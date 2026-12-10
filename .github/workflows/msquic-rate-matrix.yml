@@ -115,11 +115,28 @@ jobs:
         run: |
           set -euo pipefail
           chmod +x .ceiling-research/msquic-availability/run-rate-matrix.sh
+
+          # quicsample's server exits when stdin reaches EOF. Keep a silent FIFO
+          # open for the complete matrix so each case measures the server rather
+          # than the CI runner's closed standard input.
+          stdin_fifo="$RUNNER_TEMP/msquic-rate-matrix.stdin"
+          rm -f "$stdin_fifo"
+          mkfifo "$stdin_fifo"
+          exec 3<>"$stdin_fifo"
+          cleanup_stdin() {
+            exec 3>&- || true
+            rm -f "$stdin_fifo"
+          }
+          trap cleanup_stdin EXIT
+
           .ceiling-research/msquic-availability/run-rate-matrix.sh \
-            "$SERVER_DIR" "$ATTACKER_DIR" "$EVIDENCE_DIR"
+            "$SERVER_DIR" "$ATTACKER_DIR" "$EVIDENCE_DIR" <&3
           cat "$EVIDENCE_DIR/matrix-verdict.txt"
           test -s "$EVIDENCE_DIR/summary.tsv"
           test -s "$EVIDENCE_DIR/SHA256SUMS"
+
+          cleanup_stdin
+          trap - EXIT
 
       - name: Upload rate-matrix evidence
         if: always()
