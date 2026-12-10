@@ -24,6 +24,7 @@ jobs:
           rm -rf /tmp/rdg-status-prn-uplift
           mkdir -p /tmp/rdg-status-prn-uplift
           cp -a .evidence/rdg-status-triage/. /tmp/rdg-status-prn-uplift/
+          sed -i 's/"Status":"Active"/"status":"Active"/' /tmp/rdg-status-prn-uplift/run-poc.sh
 
       - name: Run generated/runtime unauthenticated replay
         working-directory: /tmp/rdg-status-prn-uplift
