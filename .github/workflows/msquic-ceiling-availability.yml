@@ -12,7 +12,7 @@ permissions:
 jobs:
   availability-gate:
     runs-on: ubuntu-24.04
-    timeout-minutes: 70
+    timeout-minutes: 55
     env:
       MSQUIC_COMMIT: 52cd4a7521c767edb4f94407e45c4f8db59e017d
       OPENSSL_TAG: openssl-3.5.10
@@ -34,8 +34,7 @@ jobs:
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
             build-essential cmake ninja-build pkg-config perl \
-            libnuma-dev liblttng-ust-dev \
-            openssl ca-certificates
+            libnuma-dev openssl ca-certificates
           mkdir -p "$EVIDENCE_DIR" "$(dirname "$SERVER_DIR")"
           {
             uname -a
@@ -61,22 +60,26 @@ jobs:
             > "$EVIDENCE_DIR/openssl-version.txt"
           git rev-parse HEAD > "$EVIDENCE_DIR/openssl-commit.txt"
 
-      - name: Clone exact server and attacker revisions
+      - name: Materialize exact clean and attacker source trees
         shell: bash
         run: |
           set -euo pipefail
-          git clone --recursive https://github.com/microsoft/msquic.git "$SERVER_DIR"
-          git -C "$SERVER_DIR" checkout --detach "$MSQUIC_COMMIT"
-          git -C "$SERVER_DIR" submodule update --init --recursive
+          rm -rf "$SERVER_DIR" "$ATTACKER_DIR"
+          mkdir -p "$SERVER_DIR"
+          git -C "$SERVER_DIR" init
+          git -C "$SERVER_DIR" remote add origin https://github.com/microsoft/msquic.git
+          git -C "$SERVER_DIR" fetch --depth 1 origin "$MSQUIC_COMMIT"
+          git -C "$SERVER_DIR" checkout --detach FETCH_HEAD
 
-          git clone --recursive https://github.com/microsoft/msquic.git "$ATTACKER_DIR"
-          git -C "$ATTACKER_DIR" checkout --detach "$MSQUIC_COMMIT"
-          git -C "$ATTACKER_DIR" submodule update --init --recursive
+          # The selected build uses external OpenSSL, disables tests/perf/logging,
+          # and therefore does not consume the repository's optional submodules.
+          cp -a "$SERVER_DIR" "$ATTACKER_DIR"
           git -C "$ATTACKER_DIR" apply "$GITHUB_WORKSPACE/.ceiling-research/msquic-availability/attacker.patch"
 
           git -C "$SERVER_DIR" rev-parse HEAD > "$EVIDENCE_DIR/server-commit-before-build.txt"
           git -C "$SERVER_DIR" status --short > "$EVIDENCE_DIR/server-status-before-build.txt"
           git -C "$ATTACKER_DIR" diff > "$EVIDENCE_DIR/attacker-applied.diff"
+          test ! -s "$EVIDENCE_DIR/server-status-before-build.txt"
 
       - name: Build clean server and minimized attacker
         shell: bash
@@ -87,6 +90,7 @@ jobs:
             -DQUIC_BUILD_TEST=OFF
             -DQUIC_BUILD_TOOLS=ON
             -DQUIC_BUILD_PERF=OFF
+            -DQUIC_ENABLE_LOGGING=OFF
             -DQUIC_BUILD_SHARED=ON
             -DQUIC_TLS_LIB=openssl
             -DQUIC_USE_EXTERNAL_OPENSSL=ON
