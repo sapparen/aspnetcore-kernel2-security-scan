@@ -74,6 +74,10 @@ jobs:
           fi
           grep -E 'ON_CREATING_TICKET|Cookies signed in|CUSTOMER_STATUS_UPDATED' evidence/server.log \
             > evidence/security-events.txt || true
+          cp Program.cs evidence/Program.cs
+          cp OAuthRawCapture.csproj evidence/OAuthCreatingTicketFail.csproj
+          cp capture.mjs evidence/capture.mjs
+          cp global.json evidence/global.json
           sha256sum evidence/* | sort > evidence/SHA256SUMS
           cat evidence/security-events.txt || true
           cat evidence/SHA256SUMS
