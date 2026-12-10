@@ -15,7 +15,7 @@ jobs:
     timeout-minutes: 55
     env:
       PRODUCT_COMMIT: 64c702ff2738026440eb6a8ad3360f5a374e000e
-      PRODUCT_DIR: ${{ github.workspace }}/_product/SimpleL7Proxy
+      PRODUCT_DIR: ${{ runner.temp }}/SimpleL7Proxy
       EVIDENCE_DIR: ${{ github.workspace }}/evidence/oauth-simplel7proxy
       APP_BASE_URL: http://127.0.0.1:5259
 
@@ -146,6 +146,7 @@ jobs:
           (cd "$EVIDENCE_DIR" && sha256sum * > SHA256SUMS)
 
       - name: Upload evidence bundle
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: oauth-ceiling-simplel7proxy-${{ github.run_id }}
