@@ -1,0 +1,231 @@
+name: MsQuic UAF close-trigger validation
+
+on:
+  push:
+    branches:
+      - research/msquic-uaf-close-trigger-20261211
+    paths:
+      - ".ceiling-research/msquic-uaf-r4/**"
+      - ".ceiling-research/msquic-uaf-close-trigger/**"
+      - ".github/workflows/msquic-uaf-close-trigger.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  close-trigger-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      MSQUIC_COMMIT: 52cd4a7521c767edb4f94407e45c4f8db59e017d
+      OPENSSL_TAG: openssl-3.5.10
+      OPENSSL_ROOT_DIR: /opt/openssl-3.5.10
+      OPENSSL_CONF: /etc/ssl/openssl.cnf
+      PKG_CONFIG_PATH: /opt/openssl-3.5.10/lib/pkgconfig
+      LD_LIBRARY_PATH: /opt/openssl-3.5.10/lib
+      MSQUIC_DIR: ${{ github.workspace }}/_msquic/source
+      EVIDENCE_DIR: ${{ github.workspace }}/evidence/msquic-uaf-close-trigger
+      TEST_FILTER: Basic.AutoAcceptLastConnectionAfterPeerShutdown
+
+    steps:
+      - name: Checkout research harness
+        uses: actions/checkout@v4
+
+      - name: Install native build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config perl \
+            libnuma-dev openssl ca-certificates
+          mkdir -p "$EVIDENCE_DIR" "$(dirname "$MSQUIC_DIR")"
+          {
+            date -u +utc_started=%Y-%m-%dT%H:%M:%SZ
+            uname -a
+            cmake --version
+            gcc --version
+          } > "$EVIDENCE_DIR/environment-bootstrap.txt" 2>&1
+
+      - name: Build pinned OpenSSL runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$OPENSSL_TAG" \
+            https://github.com/openssl/openssl.git "$GITHUB_WORKSPACE/_openssl"
+          cd "$GITHUB_WORKSPACE/_openssl"
+          ./Configure linux-x86_64 shared no-tests \
+            --prefix="$OPENSSL_ROOT_DIR" --libdir=lib \
+            > "$EVIDENCE_DIR/openssl-configure.log" 2>&1
+          make -j2 > "$EVIDENCE_DIR/openssl-build.log" 2>&1
+          sudo make install_sw > "$EVIDENCE_DIR/openssl-install.log" 2>&1
+          "$OPENSSL_ROOT_DIR/bin/openssl" version -a > "$EVIDENCE_DIR/openssl-version.txt"
+          git rev-parse HEAD > "$EVIDENCE_DIR/openssl-commit.txt"
+
+      - name: Materialize pinned MsQuic and apply additive test variants
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf "$MSQUIC_DIR"
+          mkdir -p "$MSQUIC_DIR"
+          git -C "$MSQUIC_DIR" init
+          git -C "$MSQUIC_DIR" remote add origin https://github.com/microsoft/msquic.git
+          git -C "$MSQUIC_DIR" fetch --depth 1 origin "$MSQUIC_COMMIT"
+          git -C "$MSQUIC_DIR" checkout --detach FETCH_HEAD
+          git -C "$MSQUIC_DIR" submodule update --init --recursive
+          git -C "$MSQUIC_DIR" apply \
+            "$GITHUB_WORKSPACE/.ceiling-research/msquic-uaf-r4/uaf-reproducer.patch"
+          git -C "$MSQUIC_DIR" apply \
+            "$GITHUB_WORKSPACE/.ceiling-research/msquic-uaf-close-trigger/close-trigger.patch"
+          git -C "$MSQUIC_DIR" rev-parse HEAD > "$EVIDENCE_DIR/msquic-commit.txt"
+          git -C "$MSQUIC_DIR" diff > "$EVIDENCE_DIR/combined-reproducer.diff"
+
+      - name: Build ASAN and Release test binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S "$MSQUIC_DIR" -B "$MSQUIC_DIR/build-asan-close" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DQUIC_TLS_LIB=openssl \
+            -DQUIC_USE_EXTERNAL_OPENSSL=ON \
+            -DOPENSSL_ROOT_DIR="$OPENSSL_ROOT_DIR" \
+            -DQUIC_BUILD_TEST=ON \
+            -DQUIC_BUILD_TOOLS=OFF \
+            -DQUIC_BUILD_PERF=OFF \
+            -DQUIC_ENABLE_LOGGING=OFF \
+            -DQUIC_ENABLE_ASAN=ON \
+            > "$EVIDENCE_DIR/asan-configure.log" 2>&1
+          cmake --build "$MSQUIC_DIR/build-asan-close" --target msquictest -j2 \
+            > "$EVIDENCE_DIR/asan-build.log" 2>&1
+
+          cmake -S "$MSQUIC_DIR" -B "$MSQUIC_DIR/build-release-close" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DQUIC_TLS_LIB=openssl \
+            -DQUIC_USE_EXTERNAL_OPENSSL=ON \
+            -DOPENSSL_ROOT_DIR="$OPENSSL_ROOT_DIR" \
+            -DQUIC_BUILD_TEST=ON \
+            -DQUIC_BUILD_TOOLS=OFF \
+            -DQUIC_BUILD_PERF=OFF \
+            -DQUIC_ENABLE_LOGGING=OFF \
+            > "$EVIDENCE_DIR/release-configure.log" 2>&1
+          cmake --build "$MSQUIC_DIR/build-release-close" --target msquictest -j2 \
+            > "$EVIDENCE_DIR/release-build.log" 2>&1
+
+      - name: Run matched close-trigger gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          asan_bin="$MSQUIC_DIR/build-asan-close/bin/Debug/msquictest"
+          release_bin="$MSQUIC_DIR/build-release-close/bin/Release/msquictest"
+          asan_lib="$MSQUIC_DIR/build-asan-close/bin/Debug:$OPENSSL_ROOT_DIR/lib"
+          release_lib="$MSQUIC_DIR/build-release-close/bin/Release:$OPENSSL_ROOT_DIR/lib"
+          test_arg="--gtest_filter=$TEST_FILTER"
+
+          [[ -x "$asan_bin" ]]
+          [[ -x "$release_bin" ]]
+          sha256sum "$asan_bin" "$release_bin" > "$EVIDENCE_DIR/binary-sha256.txt"
+
+          set +e
+          timeout 60s env \
+            ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:halt_on_error=1 \
+            LD_LIBRARY_PATH="$asan_lib" \
+            MSQUIC_RESEARCH_SCREENSHOT_DELAY_MS=1 \
+            MSQUIC_RESEARCH_ACCESS_BEFORE_SHUTDOWN=1 \
+            "$asan_bin" "$test_arg" --gtest_color=no \
+            > "$EVIDENCE_DIR/control-before.log" 2>&1
+          control_before_exit=$?
+
+          timeout 60s env \
+            ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:halt_on_error=1 \
+            LD_LIBRARY_PATH="$asan_lib" \
+            MSQUIC_RESEARCH_SCREENSHOT_DELAY_MS=1 \
+            MSQUIC_RESEARCH_CLEAR_LAST_CONNECTION=1 \
+            MSQUIC_RESEARCH_TRIGGER_CLOSE=1 \
+            "$asan_bin" "$test_arg" --gtest_color=no \
+            > "$EVIDENCE_DIR/control-clear.log" 2>&1
+          control_clear_exit=$?
+
+          timeout 60s env \
+            ASAN_OPTIONS=detect_leaks=0:abort_on_error=1:halt_on_error=1 \
+            LD_LIBRARY_PATH="$asan_lib" \
+            MSQUIC_RESEARCH_SCREENSHOT_DELAY_MS=1 \
+            MSQUIC_RESEARCH_TRIGGER_CLOSE=1 \
+            "$asan_bin" "$test_arg" --gtest_color=no \
+            > "$EVIDENCE_DIR/attack-asan.log" 2>&1
+          attack_asan_exit=$?
+
+          timeout 60s env \
+            LD_LIBRARY_PATH="$release_lib" \
+            MSQUIC_RESEARCH_SCREENSHOT_DELAY_MS=1 \
+            MSQUIC_RESEARCH_TRIGGER_CLOSE=1 \
+            "$release_bin" "$test_arg" --gtest_color=no \
+            > "$EVIDENCE_DIR/attack-release.log" 2>&1
+          attack_release_exit=$?
+          set -e
+
+          asan_uaf=false
+          asan_close_frame=false
+          impact_close=false
+          if grep -Fq 'ERROR: AddressSanitizer: heap-use-after-free' "$EVIDENCE_DIR/attack-asan.log"; then
+            asan_uaf=true
+          fi
+          if grep -Fq 'MsQuicConnection::Close' "$EVIDENCE_DIR/attack-asan.log"; then
+            asan_close_frame=true
+          fi
+          if grep -Fq '[IMPACT-CLOSE]' "$EVIDENCE_DIR/attack-asan.log"; then
+            impact_close=true
+          fi
+
+          memory_safety_gate=FAIL
+          if [[ "$control_before_exit" -eq 0 \
+             && "$control_clear_exit" -eq 0 \
+             && "$attack_asan_exit" -ne 0 \
+             && "$asan_uaf" == true \
+             && "$asan_close_frame" == true \
+             && "$impact_close" == true ]]; then
+            memory_safety_gate=PASS
+          fi
+
+          release_process_loss=NO
+          if [[ "$attack_release_exit" -ne 0 && "$attack_release_exit" -ne 124 ]]; then
+            release_process_loss=YES
+          fi
+
+          strengthening=NO
+          if [[ "$memory_safety_gate" == PASS && "$release_process_loss" == YES ]]; then
+            strengthening=YES
+          fi
+
+          {
+            printf 'CONTROL_BEFORE_EXIT=%s\n' "$control_before_exit"
+            printf 'CONTROL_CLEAR_EXIT=%s\n' "$control_clear_exit"
+            printf 'ATTACK_ASAN_EXIT=%s\n' "$attack_asan_exit"
+            printf 'ATTACK_RELEASE_EXIT=%s\n' "$attack_release_exit"
+            printf 'ASAN_UAF=%s\n' "$asan_uaf"
+            printf 'ASAN_CLOSE_FRAME=%s\n' "$asan_close_frame"
+            printf 'IMPACT_CLOSE_LOG=%s\n' "$impact_close"
+            printf 'MEMORY_SAFETY_GATE=%s\n' "$memory_safety_gate"
+            printf 'RELEASE_PROCESS_LOSS=%s\n' "$release_process_loss"
+            printf 'REALISM_STRENGTHENING=%s\n' "$strengthening"
+            printf 'CVSS_DECISION=UNCHANGED_7.5\n'
+            printf 'REACH_DECISION=UNCHANGED_R4_MULTI_INSTANCE\n'
+            printf 'CLAIM_BOUNDARY=Remote shutdown creates the stale pointer. This gate tests whether an ordinary wrapper Close cleanup call on that public pointer produces a direct UAF and release process loss.\n'
+            date -u +utc_completed=%Y-%m-%dT%H:%M:%SZ
+          } | tee "$EVIDENCE_DIR/close-trigger-result.txt"
+
+          (
+            cd "$EVIDENCE_DIR"
+            find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
+          )
+
+          [[ "$memory_safety_gate" == PASS ]]
+
+      - name: Upload close-trigger evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: msquic-uaf-close-trigger-${{ github.run_id }}
+          path: evidence/msquic-uaf-close-trigger
+          if-no-files-found: warn
+          retention-days: 30
