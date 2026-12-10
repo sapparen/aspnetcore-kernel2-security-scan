@@ -1,9 +1,9 @@
-name: RDG status-guard triage evidence
+name: RDG status-remap unauthenticated uplift
 
 on:
   push:
     branches:
-      - evidence/rdg-status-triage-20261210
+      - research/rdg-status-prn-uplift-20261210
 
 permissions:
   contents: read
@@ -19,18 +19,14 @@ jobs:
         with:
           dotnet-version: 11.0.101
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
       - name: Prepare isolated fixture
         run: |
-          rm -rf /tmp/rdg-status-triage
-          mkdir -p /tmp/rdg-status-triage
-          cp -a .evidence/rdg-status-triage/. /tmp/rdg-status-triage/
+          rm -rf /tmp/rdg-status-prn-uplift
+          mkdir -p /tmp/rdg-status-prn-uplift
+          cp -a .evidence/rdg-status-triage/. /tmp/rdg-status-prn-uplift/
 
-      - name: Run final generated/runtime replay
-        working-directory: /tmp/rdg-status-triage
+      - name: Run generated/runtime unauthenticated replay
+        working-directory: /tmp/rdg-status-prn-uplift
         run: |
           chmod +x run-poc.sh
           ./run-poc.sh
@@ -38,7 +34,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: rdg-status-triage-evidence
-          path: /tmp/rdg-status-triage/evidence
+          name: rdg-status-prn-uplift-evidence
+          path: /tmp/rdg-status-prn-uplift/evidence
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 30
