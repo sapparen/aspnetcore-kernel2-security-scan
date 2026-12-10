@@ -1,0 +1,335 @@
+name: RDG filter R4 isolated-instance validation
+
+on:
+  push:
+    paths:
+      - .github/workflows/rdg-filter-r4-isolation.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate-r4:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      DOTNET_NOLOGO: "1"
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+    steps:
+      - name: Install pinned .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.101
+
+      - name: Build generated and runtime variants
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p work evidence
+
+          cat > work/RdgR4.csproj <<'EOF'
+          <Project Sdk="Microsoft.NET.Sdk.Web">
+            <PropertyGroup>
+              <TargetFramework>net11.0</TargetFramework>
+              <Nullable>enable</Nullable>
+              <ImplicitUsings>enable</ImplicitUsings>
+              <EnableRequestDelegateGenerator Condition="'$(RdgEnabled)' == 'true'">true</EnableRequestDelegateGenerator>
+              <EmitCompilerGeneratedFiles>true</EmitCompilerGeneratedFiles>
+              <DefineConstants Condition="'$(RdgEnabled)' == 'true'">$(DefineConstants);RDG_ENABLED</DefineConstants>
+              <DefaultItemExcludes>$(DefaultItemExcludes);obj/**;bin/**</DefaultItemExcludes>
+            </PropertyGroup>
+          </Project>
+          EOF
+
+          cat > work/Program.cs <<'EOF'
+          var protectedTenant = Guid.Empty;
+          var instanceId = Environment.GetEnvironmentVariable("INSTANCE_ID") ?? "unknown";
+          var instanceSecret = Environment.GetEnvironmentVariable("INSTANCE_SECRET") ?? $"secret-{instanceId}";
+          var records = new Dictionary<Guid, BillingRecord>
+          {
+              [protectedTenant] = new($"Platform Operations {instanceId}", instanceSecret, "Active"),
+          };
+
+          var builder = WebApplication.CreateBuilder(args);
+          builder.WebHost.UseUrls("http://0.0.0.0:8080");
+          builder.Logging.ClearProviders();
+          builder.Logging.AddConsole();
+          var app = builder.Build();
+
+          app.MapGet("/health", () => Results.Json(new { instanceId, mode = BuildMode(), status = "ok" }));
+
+          app.MapGet("/accounts/{tenantId}/billing", (Guid tenantId) =>
+          {
+              Console.WriteLine($"BILLING_READ instance={instanceId} mode={BuildMode()} tenant={tenantId}");
+              return records.TryGetValue(tenantId, out var record)
+                  ? Results.Json(new { instanceId, record.Name, record.Secret, record.Status })
+                  : Results.NotFound();
+          })
+          .AddEndpointFilter(ApiKeyAndBindingFailureFilter);
+
+          app.MapPost("/accounts/{tenantId}/billing/status", async (Guid tenantId, HttpContext context) =>
+          {
+              if (!records.TryGetValue(tenantId, out var record))
+              {
+                  return Results.NotFound();
+              }
+
+              var form = await context.Request.ReadFormAsync();
+              var status = form["status"].ToString().Trim();
+              if (!string.IsNullOrWhiteSpace(status))
+              {
+                  record.Status = status;
+              }
+
+              Console.WriteLine($"BILLING_WRITE instance={instanceId} mode={BuildMode()} tenant={tenantId} status={record.Status}");
+              return Results.Json(new { instanceId, record.Name, record.Secret, record.Status });
+          })
+          .AddEndpointFilter(ApiKeyAndBindingFailureFilter);
+
+          await app.RunAsync();
+
+          async ValueTask<object?> ApiKeyAndBindingFailureFilter(
+              EndpointFilterInvocationContext context,
+              EndpointFilterDelegate next)
+          {
+              var http = context.HttpContext;
+              if (http.Response.StatusCode >= StatusCodes.Status400BadRequest)
+              {
+                  Console.WriteLine($"BINDING_FAILURE_REMAP instance={instanceId} mode={BuildMode()} original={http.Response.StatusCode} remapped=403 path={http.Request.Path}");
+                  http.Response.StatusCode = StatusCodes.Status403Forbidden;
+                  return await next(context);
+              }
+
+              var suppliedApiKey = http.Request.Headers["X-Operator-Key"].ToString();
+              if (!string.Equals(suppliedApiKey, "synthetic-operator-key", StringComparison.Ordinal))
+              {
+                  Console.WriteLine($"API_KEY_DENY instance={instanceId} mode={BuildMode()} path={http.Request.Path}");
+                  return Results.Text("Forbidden", statusCode: StatusCodes.Status403Forbidden);
+              }
+
+              Console.WriteLine($"API_KEY_ALLOW instance={instanceId} mode={BuildMode()} path={http.Request.Path}");
+              return await next(context);
+          }
+
+          static string BuildMode()
+          {
+          #if RDG_ENABLED
+              return "generated";
+          #else
+              return "runtime";
+          #endif
+          }
+
+          sealed class BillingRecord(string name, string secret, string status)
+          {
+              public string Name { get; } = name;
+              public string Secret { get; } = secret;
+              public string Status { get; set; } = status;
+          }
+          EOF
+
+          cat > work/Dockerfile.generated <<'EOF'
+          FROM mcr.microsoft.com/dotnet/aspnet:11.0.1
+          WORKDIR /app
+          COPY out/generated/ ./
+          ENTRYPOINT ["dotnet", "RdgR4.dll"]
+          EOF
+
+          cat > work/Dockerfile.runtime <<'EOF'
+          FROM mcr.microsoft.com/dotnet/aspnet:11.0.1
+          WORKDIR /app
+          COPY out/runtime/ ./
+          ENTRYPOINT ["dotnet", "RdgR4.dll"]
+          EOF
+
+          dotnet --info > evidence/dotnet-info.txt
+          dotnet publish work/RdgR4.csproj -c Release -p:RdgEnabled=true \
+            -p:BaseIntermediateOutputPath="$PWD/work/obj/generated/" \
+            -o "$PWD/work/out/generated" --nologo
+          dotnet publish work/RdgR4.csproj -c Release -p:RdgEnabled=false \
+            -p:BaseIntermediateOutputPath="$PWD/work/obj/runtime/" \
+            -o "$PWD/work/out/runtime" --nologo
+
+          docker build -f work/Dockerfile.generated -t rdg-r4-generated work
+          docker build -f work/Dockerfile.runtime -t rdg-r4-runtime work
+          docker image inspect rdg-r4-generated rdg-r4-runtime > evidence/docker-images.json
+
+      - name: Exercise two independent generated instances and matched runtime controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          API_KEY=synthetic-operator-key
+          TENANT=00000000-0000-0000-0000-000000000000
+
+          cleanup() {
+            docker rm -f rdg-gen-a rdg-gen-b rdg-run-a rdg-run-b >/dev/null 2>&1 || true
+          }
+          trap cleanup EXIT INT TERM
+
+          docker run -d --name rdg-gen-a -p 127.0.0.1:5211:8080 \
+            -e INSTANCE_ID=generated-A -e INSTANCE_SECRET=R4-A-OpsVault-18472 rdg-r4-generated
+          docker run -d --name rdg-gen-b -p 127.0.0.1:5212:8080 \
+            -e INSTANCE_ID=generated-B -e INSTANCE_SECRET=R4-B-OpsVault-29583 rdg-r4-generated
+          docker run -d --name rdg-run-a -p 127.0.0.1:5213:8080 \
+            -e INSTANCE_ID=runtime-A -e INSTANCE_SECRET=R4-A-OpsVault-18472 rdg-r4-runtime
+          docker run -d --name rdg-run-b -p 127.0.0.1:5214:8080 \
+            -e INSTANCE_ID=runtime-B -e INSTANCE_SECRET=R4-B-OpsVault-29583 rdg-r4-runtime
+
+          for port in 5211 5212 5213 5214; do
+            for _ in $(seq 1 90); do
+              curl -fsS "http://127.0.0.1:${port}/health" >/dev/null && break
+              sleep 1
+            done
+            curl -fsS "http://127.0.0.1:${port}/health" > "evidence/health-${port}.json"
+          done
+
+          docker inspect rdg-gen-a rdg-gen-b rdg-run-a rdg-run-b > evidence/container-inspect.json
+          for name in rdg-gen-a rdg-gen-b rdg-run-a rdg-run-b; do
+            docker inspect -f '{{.Name}} id={{.Id}} pid={{.State.Pid}} network={{.NetworkSettings.SandboxKey}}' "$name"
+          done | sort > evidence/independence.txt
+
+          exercise_generated() {
+            local label=$1 port=$2 secret=$3 changed=$4
+            local base="http://127.0.0.1:${port}"
+
+            local direct
+            direct=$(curl -sS -o "evidence/${label}-direct-no-key.json" -w '%{http_code}' \
+              "$base/accounts/$TENANT/billing")
+            [[ "$direct" == "403" ]]
+            ! grep -F "$secret" "evidence/${label}-direct-no-key.json" >/dev/null
+
+            local positive
+            positive=$(curl -sS -H "X-Operator-Key: $API_KEY" \
+              -o "evidence/${label}-positive.json" -w '%{http_code}' \
+              "$base/accounts/$TENANT/billing")
+            [[ "$positive" == "200" ]]
+            grep -F "$secret" "evidence/${label}-positive.json" >/dev/null
+
+            local malformed_get
+            malformed_get=$(curl -sS -o "evidence/${label}-malformed-get.json" -w '%{http_code}' \
+              "$base/accounts/not-a-guid/billing")
+            [[ "$malformed_get" == "403" ]]
+            grep -F "$secret" "evidence/${label}-malformed-get.json" >/dev/null
+
+            local malformed_post
+            malformed_post=$(curl -sS -X POST -H 'Content-Type: application/x-www-form-urlencoded' \
+              --data-urlencode "status=$changed" \
+              -o "evidence/${label}-malformed-post.json" -w '%{http_code}' \
+              "$base/accounts/not-a-guid/billing/status")
+            [[ "$malformed_post" == "403" ]]
+            grep -F "$secret" "evidence/${label}-malformed-post.json" >/dev/null
+            grep -F "$changed" "evidence/${label}-malformed-post.json" >/dev/null
+
+            local state
+            state=$(curl -sS -H "X-Operator-Key: $API_KEY" \
+              -o "evidence/${label}-state.json" -w '%{http_code}' \
+              "$base/accounts/$TENANT/billing")
+            [[ "$state" == "200" ]]
+            grep -F "$changed" "evidence/${label}-state.json" >/dev/null
+
+            printf '%s direct=%s positive=%s malformed_get=%s malformed_post=%s state=%s\n' \
+              "$label" "$direct" "$positive" "$malformed_get" "$malformed_post" "$state"
+          }
+
+          exercise_runtime() {
+            local label=$1 port=$2 secret=$3 changed=$4
+            local base="http://127.0.0.1:${port}"
+
+            local direct
+            direct=$(curl -sS -o "evidence/${label}-direct-no-key.json" -w '%{http_code}' \
+              "$base/accounts/$TENANT/billing")
+            [[ "$direct" == "403" ]]
+
+            local positive
+            positive=$(curl -sS -H "X-Operator-Key: $API_KEY" \
+              -o "evidence/${label}-positive.json" -w '%{http_code}' \
+              "$base/accounts/$TENANT/billing")
+            [[ "$positive" == "200" ]]
+            grep -F "$secret" "evidence/${label}-positive.json" >/dev/null
+
+            local malformed_get
+            malformed_get=$(curl -sS -o "evidence/${label}-malformed-get.json" -w '%{http_code}' \
+              "$base/accounts/not-a-guid/billing")
+            [[ "$malformed_get" == "403" ]]
+            ! grep -F "$secret" "evidence/${label}-malformed-get.json" >/dev/null
+
+            local malformed_post
+            malformed_post=$(curl -sS -X POST -H 'Content-Type: application/x-www-form-urlencoded' \
+              --data-urlencode "status=$changed" \
+              -o "evidence/${label}-malformed-post.json" -w '%{http_code}' \
+              "$base/accounts/not-a-guid/billing/status")
+            [[ "$malformed_post" == "403" ]]
+            ! grep -F "$secret" "evidence/${label}-malformed-post.json" >/dev/null
+
+            local state
+            state=$(curl -sS -H "X-Operator-Key: $API_KEY" \
+              -o "evidence/${label}-state.json" -w '%{http_code}' \
+              "$base/accounts/$TENANT/billing")
+            [[ "$state" == "200" ]]
+            grep -F '"status":"Active"' "evidence/${label}-state.json" >/dev/null
+            ! grep -F "$changed" "evidence/${label}-state.json" >/dev/null
+
+            printf '%s direct=%s positive=%s malformed_get=%s malformed_post=%s state=%s\n' \
+              "$label" "$direct" "$positive" "$malformed_get" "$malformed_post" "$state"
+          }
+
+          {
+            exercise_generated generated-A 5211 R4-A-OpsVault-18472 Changed-A
+            exercise_generated generated-B 5212 R4-B-OpsVault-29583 Changed-B
+            exercise_runtime runtime-A 5213 R4-A-OpsVault-18472 Runtime-A-Should-Not-Change
+            exercise_runtime runtime-B 5214 R4-B-OpsVault-29583 Runtime-B-Should-Not-Change
+          } | tee evidence/http-summary.txt
+
+          grep -F 'Changed-A' evidence/generated-A-state.json >/dev/null
+          ! grep -F 'Changed-B' evidence/generated-A-state.json >/dev/null
+          grep -F 'Changed-B' evidence/generated-B-state.json >/dev/null
+          ! grep -F 'Changed-A' evidence/generated-B-state.json >/dev/null
+
+          docker stop rdg-gen-a >/dev/null
+          curl -fsS http://127.0.0.1:5212/health > evidence/generated-B-health-after-A-stop.json
+          curl -fsS -H "X-Operator-Key: $API_KEY" \
+            http://127.0.0.1:5212/accounts/$TENANT/billing \
+            > evidence/generated-B-state-after-A-stop.json
+          grep -F 'Changed-B' evidence/generated-B-state-after-A-stop.json >/dev/null
+
+          docker logs rdg-gen-a > evidence/generated-A-server.log 2>&1 || true
+          docker logs rdg-gen-b > evidence/generated-B-server.log 2>&1
+          docker logs rdg-run-a > evidence/runtime-A-server.log 2>&1
+          docker logs rdg-run-b > evidence/runtime-B-server.log 2>&1
+
+          grep -F 'BILLING_WRITE instance=generated-A mode=generated' evidence/generated-A-server.log >/dev/null
+          grep -F 'BILLING_WRITE instance=generated-B mode=generated' evidence/generated-B-server.log >/dev/null
+          ! grep -F 'BILLING_WRITE instance=runtime-A mode=runtime' evidence/runtime-A-server.log >/dev/null
+          ! grep -F 'BILLING_WRITE instance=runtime-B mode=runtime' evidence/runtime-B-server.log >/dev/null
+
+          cp work/RdgR4.csproj work/Program.cs work/Dockerfile.generated work/Dockerfile.runtime evidence/
+          {
+            echo 'EVIDENCE_STATUS=R4_MULTI_INSTANCE_REPLAY_PASS'
+            echo 'TARGET_SDK=11.0.101'
+            echo 'TARGET_RUNTIME=Microsoft.AspNetCore.App 11.0.1'
+            echo 'SOURCE_TAG=v11.0.1'
+            echo 'SOURCE_COMMIT=eaa350d1b3433cb72cdc1c80529274914e73374e'
+            echo "WORKFLOW_COMMIT=$GITHUB_SHA"
+            echo 'ATTACKER_PRIVILEGES=NONE'
+            echo 'USER_INTERACTION=NONE'
+            echo 'REACH=R4_MULTI_INSTANCE'
+            echo 'INDEPENDENCE_BASIS=two distinct generated containers with unique container IDs, PIDs, network namespaces, secrets, and in-memory state; both directly exploited; B remains alive after A stops'
+            echo 'CVSS_VECTOR_UNCHANGED=CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:L/I:L/A:N'
+            echo 'CVSS_SCORE_UNCHANGED=6.5'
+            echo
+            cat evidence/independence.txt
+            echo
+            cat evidence/http-summary.txt
+          } > evidence/R4_VALIDATION_EVIDENCE.txt
+
+          (cd evidence && sha256sum * | sort > SHA256SUMS)
+          cat evidence/R4_VALIDATION_EVIDENCE.txt
+
+      - name: Upload immutable validation artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rdg-filter-r4-isolated-${{ github.run_id }}
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 90
