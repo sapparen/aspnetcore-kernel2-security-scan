@@ -42,7 +42,10 @@ jobs:
           git clone --filter=blob:none https://github.com/microsoft/SimpleL7Proxy.git "$PRODUCT_DIR"
           git -C "$PRODUCT_DIR" checkout --detach "$PRODUCT_COMMIT"
           python3 .ceiling-research/oauth-simplel7proxy/prepare-product.py "$PRODUCT_DIR"
-          git -C "$PRODUCT_DIR" diff -- src/CompanionApp/Program.cs > "$EVIDENCE_DIR/product-test-instrumentation.diff"
+          git -C "$PRODUCT_DIR" diff -- \
+            src/CompanionApp/Program.cs \
+            src/SimpleL7Proxy/server.cs \
+            > "$EVIDENCE_DIR/product-test-instrumentation.diff"
           git -C "$PRODUCT_DIR" rev-parse HEAD > "$EVIDENCE_DIR/product-commit.txt"
           git -C "$PRODUCT_DIR" status --short > "$EVIDENCE_DIR/product-status.txt"
           cp "$PRODUCT_DIR/ceiling-research-preparation.json" "$EVIDENCE_DIR/"
@@ -144,6 +147,7 @@ jobs:
           [[ "$remaining" -eq 0 ]]
 
           cp "$PRODUCT_DIR/src/CompanionApp/Program.cs" "$EVIDENCE_DIR/product-Program.cs"
+          cp "$PRODUCT_DIR/src/SimpleL7Proxy/server.cs" "$EVIDENCE_DIR/product-server.cs"
           (cd "$EVIDENCE_DIR" && sha256sum * > SHA256SUMS)
 
       - name: Upload evidence bundle
