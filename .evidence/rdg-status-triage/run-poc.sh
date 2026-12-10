@@ -34,10 +34,9 @@ rm -rf "$OUTPUT" "$TOOLS" "$ROOT/bin" "$ROOT/obj"
 mkdir -p "$OUTPUT" "$TOOLS"
 dotnet --info > "$OUTPUT/dotnet-info.txt"
 
-dotnet restore "$PROJECT"
-dotnet build "$PROJECT" -c Release --no-restore -p:RdgEnabled=true \
+dotnet build "$PROJECT" -c Release -p:RdgEnabled=true \
   -p:BaseIntermediateOutputPath=obj/generated/ -o bin/generated --nologo
-dotnet build "$PROJECT" -c Release --no-restore -p:RdgEnabled=false \
+dotnet build "$PROJECT" -c Release -p:RdgEnabled=false \
   -p:BaseIntermediateOutputPath=obj/runtime/ -o bin/runtime --nologo
 
 npm --prefix "$TOOLS" init -y >/dev/null
@@ -75,7 +74,6 @@ start_server() {
   return 1
 }
 
-# Generated build: boundary controls plus final browser replay.
 start_server "$ROOT/bin/generated/RdgFilterStatusGuard.dll" \
   "$GENERATED_URL" "$OUTPUT/generated-server.log"
 
@@ -118,7 +116,6 @@ grep -F 'BINDING_FAILURE_REMAP mode=generated' "$OUTPUT/generated-server.log" >/
 grep -F 'BILLING_READ mode=generated' "$OUTPUT/generated-server.log" >/dev/null
 grep -F 'BILLING_WRITE mode=generated' "$OUTPUT/generated-server.log" >/dev/null
 
-# Matched runtime RequestDelegateFactory control using the same source and request.
 start_server "$ROOT/bin/runtime/RdgFilterStatusGuard.dll" \
   "$RUNTIME_URL" "$OUTPUT/runtime-server.log"
 
