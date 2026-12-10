@@ -1,0 +1,219 @@
+name: OAuth concrete Google handler replay
+
+on:
+  push:
+    branches:
+      - research/oauth-upload-uplift-20261210
+    paths:
+      - '.evidence/oauth-google-provider-replay/**'
+      - '.github/workflows/oauth-google-provider-replay.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.101
+
+      - name: Prepare isolated concrete-provider fixture
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/oauth-google-provider-replay /tmp/oauth-google-provider-evidence
+          mkdir -p /tmp/oauth-google-provider-replay /tmp/oauth-google-provider-evidence
+          cp .evidence/oauth-google-provider-replay/OAuthGoogleProviderReplay.csproj /tmp/oauth-google-provider-replay/
+          cp .evidence/oauth-google-provider-replay/Program.cs /tmp/oauth-google-provider-replay/
+
+      - name: Build exact package target
+        working-directory: /tmp/oauth-google-provider-replay
+        run: |
+          set -euo pipefail
+          dotnet --info | tee /tmp/oauth-google-provider-evidence/dotnet-info.txt
+          dotnet restore OAuthGoogleProviderReplay.csproj
+          dotnet build OAuthGoogleProviderReplay.csproj -c Release --no-restore
+          dotnet list OAuthGoogleProviderReplay.csproj package --include-transitive \
+            | tee /tmp/oauth-google-provider-evidence/package-list.txt
+
+      - name: Run positive, attack, and negative controls
+        working-directory: /tmp/oauth-google-provider-replay
+        run: |
+          set -euo pipefail
+          EVID=/tmp/oauth-google-provider-evidence
+          ACTIVE_PID=""
+
+          cleanup() {
+            if [[ -n "${ACTIVE_PID:-}" ]]; then
+              kill "$ACTIVE_PID" 2>/dev/null || true
+              wait "$ACTIVE_PID" 2>/dev/null || true
+            fi
+          }
+          trap cleanup EXIT
+
+          run_case() {
+            local name=$1
+            local port=$2
+            local provider_user=$3
+            local rejection_action=$4
+            local token_mode=$5
+            local expected_final=$6
+            local expected_after=$7
+            local expected_email=$8
+            local expect_session=$9
+            local base="http://127.0.0.1:${port}"
+            local jar="$EVID/${name}.jar"
+            local body="$EVID/${name}-final-body.json"
+            local headers="$EVID/${name}-redirect-chain.headers"
+            local log="$EVID/${name}-server.log"
+
+            APP_ORIGIN="$base" \
+            PROVIDER_USER="$provider_user" \
+            REJECTION_ACTION="$rejection_action" \
+            TOKEN_MODE="$token_mode" \
+            ASPNETCORE_URLS="$base" \
+              dotnet exec --fx-version 11.0.1 \
+              bin/Release/net11.0/OAuthGoogleProviderReplay.dll \
+              > "$log" 2>&1 &
+            ACTIVE_PID=$!
+
+            local ready=0
+            for _ in $(seq 1 60); do
+              if curl -fsS "$base/health" >/dev/null; then
+                ready=1
+                break
+              fi
+              sleep 1
+            done
+            test "$ready" = "1"
+
+            local pre_status
+            pre_status=$(curl -sS -o /dev/null -w '%{http_code}' "$base/protected")
+            test "$pre_status" = "302"
+
+            local final_status
+            final_status=$(curl -sS -L \
+              -c "$jar" -b "$jar" \
+              -D "$headers" \
+              -o "$body" \
+              -w '%{http_code}' \
+              "$base/login?returnUrl=%2Fprotected")
+
+            local after_status
+            after_status=$(curl -sS \
+              -c "$jar" -b "$jar" \
+              -o "$EVID/${name}-after-body.txt" \
+              -w '%{http_code}' \
+              "$base/protected")
+
+            printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
+              "$name" "$provider_user" "$rejection_action" "$token_mode" \
+              "$pre_status" "$final_status" "$after_status" \
+              | tee -a "$EVID/status-matrix.tsv"
+
+            test "$final_status" = "$expected_final"
+            test "$after_status" = "$expected_after"
+
+            if [[ "$expect_session" == "yes" ]]; then
+              grep -F 'ConcreteGoogle.Session' "$jar"
+              grep -F "$expected_email" "$body"
+              grep -F "$expected_email" "$EVID/${name}-after-body.txt"
+            else
+              if grep -Fq 'ConcreteGoogle.Session' "$jar"; then
+                echo "unexpected session cookie in $name" >&2
+                exit 1
+              fi
+            fi
+
+            kill "$ACTIVE_PID" 2>/dev/null || true
+            wait "$ACTIVE_PID" 2>/dev/null || true
+            ACTIVE_PID=""
+          }
+
+          printf 'case\tprovider_user\trejection_action\ttoken_mode\tpreauth_status\tfinal_status\tafter_status\n' \
+            > "$EVID/status-matrix.tsv"
+
+          run_case external-fail 5200 external fail valid 200 200 external.user@example.net yes
+          run_case employee-allow 5201 employee fail valid 200 200 employee@corp.invalid yes
+          run_case external-throw 5202 external throw valid 401 302 none no
+          run_case invalid-code 5203 external fail invalid 401 302 none no
+
+          grep -F 'CREATING_TICKET_REJECT action=FAIL email=external.user@example.net hd=example.net result_failure_present=True' \
+            "$EVID/external-fail-server.log"
+          grep -F 'TICKET_RECEIVED email=external.user@example.net' \
+            "$EVID/external-fail-server.log"
+          grep -F 'AuthenticationScheme: Cookies signed in.' \
+            "$EVID/external-fail-server.log"
+
+          grep -F 'CREATING_TICKET_ALLOW email=employee@corp.invalid hd=corp.invalid' \
+            "$EVID/employee-allow-server.log"
+          grep -F 'TICKET_RECEIVED email=employee@corp.invalid' \
+            "$EVID/employee-allow-server.log"
+
+          grep -F 'CREATING_TICKET_REJECT action=THROW email=external.user@example.net hd=example.net' \
+            "$EVID/external-throw-server.log"
+          grep -F 'REMOTE_FAILURE type=InvalidOperationException' \
+            "$EVID/external-throw-server.log"
+
+          grep -F 'TOKEN_REJECT code=invalid-code' "$EVID/invalid-code-server.log"
+          grep -F 'REMOTE_FAILURE' "$EVID/invalid-code-server.log"
+          if grep -Fq 'CREATING_TICKET_' "$EVID/invalid-code-server.log"; then
+            echo 'CreatingTicket unexpectedly ran after invalid provider code' >&2
+            exit 1
+          fi
+
+          cat "$EVID/status-matrix.tsv"
+
+      - name: Preserve provenance and claim boundary
+        if: always()
+        run: |
+          set -euo pipefail
+          EVID=/tmp/oauth-google-provider-evidence
+          mkdir -p "$EVID"
+          cp .evidence/oauth-google-provider-replay/Program.cs "$EVID/Program.cs"
+          cp .evidence/oauth-google-provider-replay/OAuthGoogleProviderReplay.csproj "$EVID/OAuthGoogleProviderReplay.csproj"
+          cp .github/workflows/oauth-google-provider-replay.yml "$EVID/oauth-google-provider-replay.yml"
+
+          cat > "$EVID/source-provenance.txt" <<EOF
+          TARGET_TAG=dotnet/aspnetcore v11.0.1
+          GOOGLE_HANDLER_BLOB_SHA=6b8ddb98414770f7ba15b4fbd14fbb0bc58de16e
+          GOOGLE_OPTIONS_BLOB_SHA=1eb93c2974545d873f69f2f34868cf636c647d05
+          REMOTE_AUTH_HANDLER_BLOB_SHA=0119ad1493b18e571032cb1422709c33110762d3
+          HARNESS_REPOSITORY=${GITHUB_REPOSITORY}
+          HARNESS_COMMIT=${GITHUB_SHA}
+          WORKFLOW_RUN=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          EOF
+
+          cat > "$EVID/claim-boundary.txt" <<'EOF'
+          CLAIM=The concrete built-in GoogleHandler signs in an external identity after OnCreatingTicket explicitly records Fail().
+          NEW_PROTECTED_CAPABILITY=The rejected external identity obtains an authenticated application session and reads /protected.
+          POSITIVE_CONTROL=An approved corp.invalid identity obtains the same protected capability through the intended path.
+          NEGATIVE_CONTROL_THROW=The same external identity is denied when the policy event throws instead of calling Fail().
+          NEGATIVE_CONTROL_PROVIDER=An invalid provider authorization code is denied before OnCreatingTicket and no session cookie is issued.
+          PRODUCT_BOUNDARY=Microsoft.AspNetCore.Authentication.Google 11.0.1 and ASP.NET Core shared runtime 11.0.1.
+          LIMITATION=Authorization, token, and userinfo endpoints are an isolated loopback emulator; no real Google account or production service was contacted.
+          CVSS_CHANGE=NONE
+          REACH_CHANGE=NONE
+          EOF
+
+          (
+            cd "$EVID"
+            find . -maxdepth 1 -type f ! -name SHA256SUMS -print0 \
+              | sort -z \
+              | xargs -0 sha256sum > SHA256SUMS
+          )
+          cat "$EVID/claim-boundary.txt"
+          cat "$EVID/SHA256SUMS"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oauth-google-provider-replay-evidence
+          path: /tmp/oauth-google-provider-evidence
+          if-no-files-found: error
+          retention-days: 30
