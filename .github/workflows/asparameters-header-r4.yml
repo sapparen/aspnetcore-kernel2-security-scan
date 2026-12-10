@@ -31,17 +31,25 @@ jobs:
         run: |
           set -euo pipefail
           workdir="$RUNNER_TEMP/asparameters-header-r4"
+          evidence="$GITHUB_WORKSPACE/evidence/asparameters-header-r4"
           rm -rf "$workdir"
           mkdir -p "$workdir"
           cp -a "$GITHUB_WORKSPACE/.ceiling-research/asparameters-header-r4/." "$workdir/"
           chmod +x "$workdir/run-header-r4-gate.sh"
-          "$workdir/run-header-r4-gate.sh" \
-            "$GITHUB_WORKSPACE/evidence/asparameters-header-r4"
-          cat "$GITHUB_WORKSPACE/evidence/asparameters-header-r4/HEADER_R4_VALIDATION_EVIDENCE.txt"
-          grep -F 'EVIDENCE_STATUS=PASS' \
-            "$GITHUB_WORKSPACE/evidence/asparameters-header-r4/HEADER_R4_VALIDATION_EVIDENCE.txt"
-          grep -F 'R4_MULTI_INSTANCE_GATE=PASS' \
-            "$GITHUB_WORKSPACE/evidence/asparameters-header-r4/HEADER_R4_VALIDATION_EVIDENCE.txt"
+          "$workdir/run-header-r4-gate.sh" "$evidence"
+          cat "$evidence/HEADER_R4_VALIDATION_EVIDENCE.txt"
+          grep -F 'EVIDENCE_STATUS=PASS' "$evidence/HEADER_R4_VALIDATION_EVIDENCE.txt"
+          grep -F 'R4_MULTI_INSTANCE_GATE=PASS' "$evidence/HEADER_R4_VALIDATION_EVIDENCE.txt"
+
+          # The gate script's EXIT trap stops all four application processes.
+          # Rebuild and verify the manifest only after those logs are final.
+          (
+            cd "$evidence"
+            find . -type f ! -name SHA256SUMS -print0 \
+              | sort -z \
+              | xargs -0 sha256sum > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
 
       - name: Upload header-source evidence
         if: always()
