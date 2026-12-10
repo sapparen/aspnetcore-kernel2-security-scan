@@ -1,0 +1,151 @@
+name: OAuth ceiling — SimpleL7Proxy CompanionApp
+
+on:
+  push:
+    branches:
+      - research/oauth-ceiling-simplel7proxy-20261210
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate-product-impact:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      PRODUCT_COMMIT: 64c702ff2738026440eb6a8ad3360f5a374e000e
+      PRODUCT_DIR: ${{ github.workspace }}/_product/SimpleL7Proxy
+      EVIDENCE_DIR: ${{ github.workspace }}/evidence/oauth-simplel7proxy
+      APP_BASE_URL: http://127.0.0.1:5259
+
+    steps:
+      - name: Checkout research harness
+        uses: actions/checkout@v4
+
+      - name: Install .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Clone and prepare pinned Microsoft product
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$(dirname "$PRODUCT_DIR")" "$EVIDENCE_DIR"
+          git clone --filter=blob:none https://github.com/microsoft/SimpleL7Proxy.git "$PRODUCT_DIR"
+          git -C "$PRODUCT_DIR" checkout --detach "$PRODUCT_COMMIT"
+          python3 .ceiling-research/oauth-simplel7proxy/prepare-product.py "$PRODUCT_DIR"
+          git -C "$PRODUCT_DIR" diff -- src/CompanionApp/Program.cs > "$EVIDENCE_DIR/product-test-instrumentation.diff"
+          git -C "$PRODUCT_DIR" rev-parse HEAD > "$EVIDENCE_DIR/product-commit.txt"
+          git -C "$PRODUCT_DIR" status --short > "$EVIDENCE_DIR/product-status.txt"
+          cp "$PRODUCT_DIR/ceiling-research-preparation.json" "$EVIDENCE_DIR/"
+          dotnet --info > "$EVIDENCE_DIR/dotnet-info.txt"
+
+      - name: Build actual CompanionApp
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet restore "$PRODUCT_DIR/src/CompanionApp/CompanionApp.csproj"
+          dotnet build "$PRODUCT_DIR/src/CompanionApp/CompanionApp.csproj" \
+            -c Release --no-restore --nologo
+
+      - name: Install browser runtime
+        shell: bash
+        working-directory: .ceiling-research/oauth-simplel7proxy
+        run: |
+          set -euo pipefail
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund playwright >/dev/null
+          npx playwright install --with-deps chromium
+
+      - name: Execute bounded product integration replay
+        shell: bash
+        env:
+          ASPNETCORE_URLS: http://127.0.0.1:5259
+          ASPNETCORE_ENVIRONMENT: Development
+          CompanionApp__Authentication__Enabled: "true"
+          CompanionApp__Authentication__Provider: GitHub
+          CompanionApp__Authentication__LoginUrl: /login
+          CompanionApp__Authentication__UnauthorizedRedirectUrl: /access-denied
+          CompanionApp__Authentication__GitHub__ClientId: ceiling-research-client
+          CompanionApp__Authentication__GitHub__ClientSecret: ceiling-research-secret
+          CompanionApp__Authentication__GitHub__AllowedUsers__0: approved-operator
+          CompanionApp__Authentication__GitHub__Scopes__0: read:user
+          CompanionApp__Authentication__GitHub__AuthorizationEndpoint: http://127.0.0.1:7001/login/oauth/authorize
+          CompanionApp__Authentication__GitHub__TokenEndpoint: http://127.0.0.1:7001/login/oauth/access_token
+          CompanionApp__Authentication__GitHub__UserInformationEndpoint: http://127.0.0.1:7001/user
+          Logging__LogLevel__Microsoft.AspNetCore.Authentication: Information
+        run: |
+          set -euo pipefail
+          mkdir -p "$EVIDENCE_DIR"
+          provider_pid=''
+          app_pid=''
+          cleanup() {
+            if [[ -n "$app_pid" ]]; then kill "$app_pid" 2>/dev/null || true; fi
+            if [[ -n "$provider_pid" ]]; then kill "$provider_pid" 2>/dev/null || true; fi
+            wait "$app_pid" 2>/dev/null || true
+            wait "$provider_pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT INT TERM
+
+          node .ceiling-research/oauth-simplel7proxy/mock-oauth.mjs \
+            > "$EVIDENCE_DIR/oauth-provider.log" 2>&1 &
+          provider_pid=$!
+
+          for _ in $(seq 1 30); do
+            curl -fsS http://127.0.0.1:7001/health >/dev/null && break
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:7001/health >/dev/null
+
+          dotnet run --project "$PRODUCT_DIR/src/CompanionApp/CompanionApp.csproj" \
+            -c Release --no-build --no-launch-profile -- --uionly \
+            > "$EVIDENCE_DIR/companionapp.log" 2>&1 &
+          app_pid=$!
+
+          ready=0
+          for _ in $(seq 1 90); do
+            if curl -sS -D "$EVIDENCE_DIR/preauth-headers.txt" -o /dev/null \
+              "$APP_BASE_URL/history" && grep -Eq '^HTTP/.* 302' "$EVIDENCE_DIR/preauth-headers.txt"; then
+              ready=1
+              break
+            fi
+            if ! kill -0 "$app_pid" 2>/dev/null; then
+              cat "$EVIDENCE_DIR/companionapp.log" >&2
+              exit 1
+            fi
+            sleep 1
+          done
+          [[ "$ready" == 1 ]]
+
+          NODE_PATH=.ceiling-research/oauth-simplel7proxy/node_modules \
+          EVIDENCE_DIR="$EVIDENCE_DIR" APP_BASE_URL="$APP_BASE_URL" \
+            node .ceiling-research/oauth-simplel7proxy/capture.mjs
+
+          grep -F 'CEILING_RESEARCH_ALLOWLIST_REJECT login=outsider-researcher' \
+            "$EVIDENCE_DIR/companionapp.log"
+          grep -F 'AUTH_COOKIE_ISSUED=true' "$EVIDENCE_DIR/result.txt"
+          grep -F 'HISTORY_RECORDS_EXPOSED=25' "$EVIDENCE_DIR/result.txt"
+          grep -F 'HISTORY_RECORDS_DELETED=25' "$EVIDENCE_DIR/result.txt"
+
+          remaining=$(find "$PRODUCT_DIR/src/CompanionApp/data/history" -type f -name '*.json' | wc -l)
+          printf 'NATIVE_HISTORY_FILES_REMAINING=%s\n' "$remaining" \
+            >> "$EVIDENCE_DIR/result.txt"
+          [[ "$remaining" -eq 0 ]]
+
+          cp "$PRODUCT_DIR/src/CompanionApp/Program.cs" "$EVIDENCE_DIR/product-Program.cs"
+          (cd "$EVIDENCE_DIR" && sha256sum * > SHA256SUMS)
+
+      - name: Upload evidence bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: oauth-ceiling-simplel7proxy-${{ github.run_id }}
+          path: evidence/oauth-simplel7proxy
+          if-no-files-found: error
+          retention-days: 30
