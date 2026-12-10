@@ -32,10 +32,9 @@ rm -rf "$OUTPUT" "$TOOLS" "$ROOT/bin" "$ROOT/obj"
 mkdir -p "$OUTPUT" "$TOOLS"
 dotnet --info > "$OUTPUT/dotnet-info.txt"
 
-dotnet restore "$PROJECT"
-dotnet build "$PROJECT" -c Release --no-restore -p:RdgEnabled=true \
+dotnet build "$PROJECT" -c Release -p:RdgEnabled=true \
   -p:BaseIntermediateOutputPath=obj/generated/ -o bin/generated --nologo
-dotnet build "$PROJECT" -c Release --no-restore -p:RdgEnabled=false \
+dotnet build "$PROJECT" -c Release -p:RdgEnabled=false \
   -p:BaseIntermediateOutputPath=obj/runtime/ -o bin/runtime --nologo
 
 npm --prefix "$TOOLS" init -y >/dev/null
@@ -73,7 +72,6 @@ start_server() {
   return 1
 }
 
-# Generated build: final attacker replay.
 start_server "$ROOT/bin/generated/RdgAsParametersAttributePrecedence.dll" \
   "$GENERATED_URL" "$OUTPUT/generated-server.log"
 
@@ -119,7 +117,6 @@ grep -F 'CONTRACT_READ mode=generated' "$OUTPUT/generated-server.log" \
 grep -F 'CONTRACT_WRITE mode=generated' "$OUTPUT/generated-server.log" \
   | grep -F 'bound=employee' >/dev/null
 
-# Matched runtime RequestDelegateFactory control.
 start_server "$ROOT/bin/runtime/RdgAsParametersAttributePrecedence.dll" \
   "$RUNTIME_URL" "$OUTPUT/runtime-server.log"
 
