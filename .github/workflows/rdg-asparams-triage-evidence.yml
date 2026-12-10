@@ -23,8 +23,14 @@ jobs:
         with:
           node-version: 22
 
+      - name: Prepare isolated fixture
+        run: |
+          rm -rf /tmp/rdg-asparams-triage
+          mkdir -p /tmp/rdg-asparams-triage
+          cp -a .evidence/rdg-asparams-triage/. /tmp/rdg-asparams-triage/
+
       - name: Run final generated/runtime replay
-        working-directory: .evidence/rdg-asparams-triage
+        working-directory: /tmp/rdg-asparams-triage
         run: |
           chmod +x run-poc.sh
           ./run-poc.sh
@@ -33,6 +39,6 @@ jobs:
         if: always()
         with:
           name: rdg-asparams-triage-evidence
-          path: .evidence/rdg-asparams-triage/evidence
+          path: /tmp/rdg-asparams-triage/evidence
           if-no-files-found: error
           retention-days: 7
