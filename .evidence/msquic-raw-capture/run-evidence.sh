@@ -287,7 +287,12 @@ cp "$support_dir/run-evidence.sh" "$evidence_dir/run-evidence.sh"
     prlimit --version | head -n1
 } > "$evidence_dir/environment.txt"
 
-sha256sum "$evidence_dir"/* | sort > "$evidence_dir/SHA256SUMS"
+(
+    cd "$evidence_dir"
+    find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%P\0' \
+        | sort -z \
+        | xargs -0 sha256sum
+) > "$evidence_dir/SHA256SUMS"
 cat "$evidence_dir/limit-info.txt"
 tail -n 20 "$evidence_dir/control-memory.tsv"
 tail -n 30 "$evidence_dir/memory.tsv"
