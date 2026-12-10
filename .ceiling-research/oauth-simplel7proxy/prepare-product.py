@@ -21,12 +21,12 @@ def main() -> None:
 
     root = pathlib.Path(sys.argv[1]).resolve()
     program = root / "src" / "CompanionApp" / "Program.cs"
-    if not program.exists():
-        raise SystemExit(f"missing {program}")
+    server = root / "src" / "SimpleL7Proxy" / "server.cs"
+    if not program.exists() or not server.exists():
+        raise SystemExit(f"missing product source under {root}")
 
     # Keep SDK selection local to the cloned product. Without this file, dotnet
-    # walks upward into the parent ASP.NET Core research checkout and consumes
-    # that unrelated repository's global.json.
+    # can walk upward into an unrelated parent checkout and consume its SDK policy.
     (root / "global.json").write_text(
         json.dumps(
             {
@@ -64,6 +64,17 @@ def main() -> None:
         'Console.WriteLine($"CEILING_RESEARCH_ALLOWLIST_REJECT login={login} cookie_scheme={cookieScheme}");\n                                context.Fail("The GitHub account is not authorized for Companion App.");\n                                return;',
     )
     program.write_text(source, encoding="utf-8")
+
+    # The pinned Microsoft revision references Shared.Auth.IncomingAuthValidator
+    # from server.cs and already references Shared.csproj, but omits the namespace
+    # import. Restore only that missing import so the exact revision compiles.
+    server_source = server.read_text(encoding="utf-8")
+    server_source = replace_once(
+        server_source,
+        "using Shared.HealthProbe;\n",
+        "using Shared.Auth;\nusing Shared.HealthProbe;\n",
+    )
+    server.write_text(server_source, encoding="utf-8")
 
     history_root = root / "src" / "CompanionApp" / "data" / "history" / "2026-12" / "10"
     history_root.mkdir(parents=True, exist_ok=True)
@@ -120,9 +131,10 @@ def main() -> None:
         "product": "microsoft/SimpleL7Proxy",
         "pinned_commit": PINNED_COMMIT,
         "test_only_changes": [
-            "Local global.json added solely to prevent parent-repository SDK selection",
-            "OAuth endpoint URLs made configuration-overridable for loopback provider",
-            "One console evidence line added before existing context.Fail call",
+            "Local global.json added solely to isolate SDK selection",
+            "Missing using Shared.Auth restored in server.cs so the pinned product revision compiles",
+            "OAuth endpoint URLs made configuration-overridable for a loopback provider",
+            "One console evidence line added immediately before the existing context.Fail call",
             "25 synthetic records added through the product's native disk-history format",
         ],
         "security_logic_changed": False,
