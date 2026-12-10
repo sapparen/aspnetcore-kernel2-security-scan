@@ -1,0 +1,56 @@
+name: RDG status-remap R4 multi-instance gate
+
+on:
+  push:
+    branches:
+      - research/rdg-status-r4-multi-instance-20261211
+    paths:
+      - ".evidence/rdg-status-triage/run-r4-multi-instance-gate.sh"
+      - ".evidence/rdg-status-triage/Program.cs"
+      - ".evidence/rdg-status-triage/RdgFilterStatusGuard.csproj"
+      - ".evidence/rdg-status-triage/global.json"
+      - ".github/workflows/rdg-status-r4-multi-instance.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  r4-multi-instance-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout research harness
+        uses: actions/checkout@v4
+
+      - name: Install pinned .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.101
+
+      - name: Run two-instance generated/control gate
+        working-directory: .evidence/rdg-status-triage
+        env:
+          RDG_RUNTIME_IMAGE: mcr.microsoft.com/dotnet/aspnet:11.0.1
+        run: |
+          chmod +x run-r4-multi-instance-gate.sh
+          ./run-r4-multi-instance-gate.sh "$GITHUB_WORKSPACE/evidence/rdg-status-r4"
+          grep -F 'GENERATED_STATE_ISOLATION=PASS_DISTINCT_A_AND_B' \
+            "$GITHUB_WORKSPACE/evidence/rdg-status-r4/reach-gate-result.txt"
+          grep -F 'CONTAINER_INSTANCES_DISTINCT=true' \
+            "$GITHUB_WORKSPACE/evidence/rdg-status-r4/reach-gate-result.txt"
+          grep -F 'PROCESS_IDENTITIES_DISTINCT=true' \
+            "$GITHUB_WORKSPACE/evidence/rdg-status-r4/reach-gate-result.txt"
+          grep -F 'NETWORK_NAMESPACES_DISTINCT=true' \
+            "$GITHUB_WORKSPACE/evidence/rdg-status-r4/reach-gate-result.txt"
+          grep -F 'R4_MULTI_INSTANCE_GATE=PASS' \
+            "$GITHUB_WORKSPACE/evidence/rdg-status-r4/reach-gate-result.txt"
+
+      - name: Upload R4 evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rdg-status-r4-multi-instance-${{ github.run_id }}
+          path: evidence/rdg-status-r4
+          if-no-files-found: error
+          retention-days: 30
