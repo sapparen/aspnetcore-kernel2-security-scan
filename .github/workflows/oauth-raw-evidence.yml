@@ -46,7 +46,7 @@ jobs:
           npm install --no-audit --no-fund playwright
           npx playwright install --with-deps chromium
 
-      - name: Start fixture on loopback
+      - name: Start rejected-identity fixture on loopback
         working-directory: /tmp/oauth-raw-capture
         run: |
           ASPNETCORE_URLS=http://127.0.0.1:5100 \
@@ -63,9 +63,39 @@ jobs:
           cat evidence/server.log
           exit 1
 
-      - name: Capture raw attacker-view screenshots
+      - name: Capture raw attacker-view screenshots and pre-auth control
         working-directory: /tmp/oauth-raw-capture
-        run: node capture.mjs
+        run: |
+          curl -sS -D evidence/preauth-headers.txt -o /dev/null \
+            http://127.0.0.1:5100/customers/42
+          grep -Eq '^HTTP/.* 302' evidence/preauth-headers.txt
+          node capture.mjs
+
+      - name: Run matched approved-tenant control
+        working-directory: /tmp/oauth-raw-capture
+        run: |
+          kill "$(cat evidence/server.pid)" 2>/dev/null || true
+          wait "$(cat evidence/server.pid)" 2>/dev/null || true
+          sleep 1
+
+          OAUTH_TEST_USER=employee ASPNETCORE_URLS=http://127.0.0.1:5100 \
+            dotnet exec --fx-version 11.0.1 \
+            bin/Release/net11.0/OAuthCreatingTicketFail.dll \
+            > evidence/approved-server.log 2>&1 &
+          echo $! > evidence/server.pid
+          for i in $(seq 1 60); do
+            if curl -fsS http://127.0.0.1:5100/health >/dev/null; then
+              break
+            fi
+            sleep 1
+          done
+
+          curl -sS -L \
+            -c evidence/approved-cookie.jar -b evidence/approved-cookie.jar \
+            'http://127.0.0.1:5100/login?returnUrl=%2Fcustomers%2F42' \
+            -o evidence/approved-page.html
+          grep -F 'employee@corp.invalid' evidence/approved-page.html
+          grep -F 'action=ALLOW' evidence/approved-server.log
 
       - name: Capture final runtime evidence
         if: always()
@@ -73,9 +103,14 @@ jobs:
         run: |
           if [[ -f evidence/server.pid ]]; then
             kill "$(cat evidence/server.pid)" 2>/dev/null || true
+            wait "$(cat evidence/server.pid)" 2>/dev/null || true
           fi
-          grep -E 'ON_CREATING_TICKET|Cookies signed in|CUSTOMER_STATUS_UPDATED' evidence/server.log \
-            > evidence/security-events.txt || true
+          {
+            grep -E 'ON_CREATING_TICKET|Cookies signed in|CUSTOMER_STATUS_UPDATED' \
+              evidence/server.log || true
+            grep -E 'ON_CREATING_TICKET|Cookies signed in' \
+              evidence/approved-server.log || true
+          } > evidence/security-events.txt
           cp Program.cs evidence/Program.cs
           cp OAuthCreatingTicketFail.csproj evidence/OAuthCreatingTicketFail.csproj
           cp capture.mjs evidence/capture.mjs
