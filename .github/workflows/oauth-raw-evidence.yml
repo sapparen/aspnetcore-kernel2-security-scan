@@ -27,7 +27,8 @@ jobs:
         run: |
           rm -rf /tmp/oauth-raw-capture
           mkdir -p /tmp/oauth-raw-capture/evidence
-          cp .evidence/oauth-raw-capture/OAuthRawCapture.csproj /tmp/oauth-raw-capture/
+          cp .evidence/oauth-raw-capture/OAuthRawCapture.csproj \
+            /tmp/oauth-raw-capture/OAuthCreatingTicketFail.csproj
           cp .evidence/oauth-raw-capture/Program.cs /tmp/oauth-raw-capture/
           cp .evidence/oauth-raw-capture/capture.mjs /tmp/oauth-raw-capture/
           cp .evidence/oauth-raw-capture/global.json /tmp/oauth-raw-capture/
@@ -36,8 +37,8 @@ jobs:
         working-directory: /tmp/oauth-raw-capture
         run: |
           dotnet --info | tee evidence/dotnet-info.txt
-          dotnet restore
-          dotnet build -c Release --no-restore
+          dotnet restore OAuthCreatingTicketFail.csproj
+          dotnet build OAuthCreatingTicketFail.csproj -c Release --no-restore
 
       - name: Install browser driver
         working-directory: /tmp/oauth-raw-capture
@@ -49,7 +50,8 @@ jobs:
         working-directory: /tmp/oauth-raw-capture
         run: |
           ASPNETCORE_URLS=http://127.0.0.1:5100 \
-            dotnet exec --fx-version 11.0.1 bin/Release/net11.0/OAuthRawCapture.dll \
+            dotnet exec --fx-version 11.0.1 \
+            bin/Release/net11.0/OAuthCreatingTicketFail.dll \
             > evidence/server.log 2>&1 &
           echo $! > evidence/server.pid
           for i in $(seq 1 60); do
@@ -75,7 +77,7 @@ jobs:
           grep -E 'ON_CREATING_TICKET|Cookies signed in|CUSTOMER_STATUS_UPDATED' evidence/server.log \
             > evidence/security-events.txt || true
           cp Program.cs evidence/Program.cs
-          cp OAuthRawCapture.csproj evidence/OAuthCreatingTicketFail.csproj
+          cp OAuthCreatingTicketFail.csproj evidence/OAuthCreatingTicketFail.csproj
           cp capture.mjs evidence/capture.mjs
           cp global.json evidence/global.json
           sha256sum evidence/* | sort > evidence/SHA256SUMS
