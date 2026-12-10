@@ -56,14 +56,22 @@ DOCKERFILE
 docker build -t "$image_name" -f "$evidence_dir/Dockerfile" "$evidence_dir" \
   > "$evidence_dir/docker-build.log" 2>&1
 
+# quicsample exits with status 0 for some transport-level connection failures.
+# A probe therefore succeeds only when its output confirms an established
+# connection. The raw process status is retained beside every probe log.
 run_probe() {
   local log=$1
   set +e
   timeout 12s env LD_LIBRARY_PATH="$server_lib_dir:$openssl_lib" \
     "$probe_bin" -client -unsecure -target:localhost >"$log" 2>&1
-  local rc=$?
+  local process_rc=$?
   set -e
-  printf '%s' "$rc"
+  printf '%s\n' "$process_rc" > "${log}.process-rc"
+  if grep -Fq '] Connected' "$log"; then
+    printf '0'
+  else
+    printf '1'
+  fi
 }
 
 start_server() {
@@ -164,6 +172,7 @@ for index in $(seq 1 "$client_count"); do
 done
 
 attack_start=$(date +%s)
+process_loss=false
 service_loss=false
 post_loss_probe_rc=0
 while :; do
@@ -177,16 +186,15 @@ while :; do
   if [[ "$running" == true ]]; then
     rc=$(run_probe "$evidence_dir/attack/probe-${elapsed}.log")
   else
+    process_loss=true
     rc=$(run_probe "$evidence_dir/attack/post-loss-probe-${elapsed}.log")
     post_loss_probe_rc=$rc
-    service_loss=true
+    [[ "$rc" != 0 ]] && service_loss=true
   fi
   printf '%s\t%s\t%s\t%s\t%s\t%s\n' "$elapsed" "$memory" "$rc" "$running" "$oom" "$exit_code" >> "$evidence_dir/attack/timeline.tsv"
 
-  [[ "$service_loss" == true ]] && break
-  if [[ "$elapsed" -ge "$attack_seconds" ]]; then
-    break
-  fi
+  [[ "$process_loss" == true ]] && break
+  [[ "$elapsed" -ge "$attack_seconds" ]] && break
   sleep 3
 done
 
@@ -206,12 +214,15 @@ final_exit=$(docker inspect -f '{{.State.ExitCode}}' msquic-ceiling-attack 2>/de
   printf 'ATTACK_SERVER_OOM_KILLED=%s\n' "$final_oom"
   printf 'ATTACK_SERVER_EXIT_CODE=%s\n' "$final_exit"
   printf 'POST_LOSS_PROBE_RC=%s\n' "$post_loss_probe_rc"
+  printf 'PROCESS_LOSS_OBSERVED=%s\n' "$process_loss"
   printf 'SERVICE_LOSS_OBSERVED=%s\n' "$service_loss"
 } >> "$evidence_dir/gate-result.txt"
 
-[[ "$service_loss" == true ]] || { echo 'No service loss within bounded attack window' >&2; exit 1; }
-[[ "$post_loss_probe_rc" != 0 ]] || { echo 'Probe unexpectedly succeeded after service loss' >&2; exit 1; }
+[[ "$process_loss" == true ]] || { echo 'No process loss within bounded attack window' >&2; exit 1; }
+[[ "$service_loss" == true ]] || { echo 'Legitimate probe still established a connection after process loss' >&2; exit 1; }
+[[ "$post_loss_probe_rc" != 0 ]] || { echo 'Probe unexpectedly established a connection after process loss' >&2; exit 1; }
 [[ "$final_running" == false ]] || { echo 'Server still running' >&2; exit 1; }
+[[ "$final_oom" == true ]] || { echo 'Process stopped without an OOM kill' >&2; exit 1; }
 
 printf 'AVAILABILITY_GATE=PASS\n' >> "$evidence_dir/gate-result.txt"
 docker rm -f msquic-ceiling-attack >/dev/null 2>&1 || true
