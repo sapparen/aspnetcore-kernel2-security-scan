@@ -28,8 +28,17 @@ jobs:
         with:
           dotnet-version: 11.0.101
 
+      - name: Prepare isolated fixture
+        run: |
+          rm -rf /tmp/rdg-status-r4
+          mkdir -p /tmp/rdg-status-r4
+          cp .evidence/rdg-status-triage/Program.cs /tmp/rdg-status-r4/
+          cp .evidence/rdg-status-triage/RdgFilterStatusGuard.csproj /tmp/rdg-status-r4/
+          cp .evidence/rdg-status-triage/global.json /tmp/rdg-status-r4/
+          cp .evidence/rdg-status-triage/run-r4-multi-instance-gate.sh /tmp/rdg-status-r4/
+
       - name: Run two-instance generated/control gate
-        working-directory: .evidence/rdg-status-triage
+        working-directory: /tmp/rdg-status-r4
         env:
           RDG_RUNTIME_IMAGE: mcr.microsoft.com/dotnet/aspnet:11.0.1
         run: |
