@@ -102,6 +102,12 @@ generated_post_code=$(curl -sS -b "$OUTPUT/generated-cookie.jar" \
 [[ "$generated_post_code" == "200" ]]
 grep -F 'Approved by external partner' "$OUTPUT/generated-post.html" >/dev/null
 
+# Restart the generated application before the browser replay so the raw
+# START/EXPLOIT/RESULT series begins from pristine in-memory state.
+stop_server
+start_server "$ROOT/bin/generated/RdgAsParametersAttributePrecedence.dll" \
+  "$GENERATED_URL" "$OUTPUT/generated-browser-server.log"
+
 (
   cd "$TOOLS"
   OUTPUT_DIR="$OUTPUT" BASE_URL="$GENERATED_URL" node capture.mjs
@@ -166,6 +172,7 @@ grep -F 'CONTRACT_WRITE mode=runtime' "$OUTPUT/runtime-server.log" \
   echo
   echo "=== GENERATED SECURITY EVENTS ==="
   grep -E 'CONTRACT_READ|CONTRACT_WRITE' "$OUTPUT/generated-server.log"
+  grep -E 'CONTRACT_READ|CONTRACT_WRITE' "$OUTPUT/generated-browser-server.log"
   echo
   echo "=== RUNTIME CONTROL EVENTS ==="
   grep -E 'CONTRACT_READ|CONTRACT_WRITE' "$OUTPUT/runtime-server.log"
@@ -198,7 +205,7 @@ cp "$PROJECT" Program.cs run-poc.sh capture.mjs global.json "$OUTPUT/"
   sha256sum \
     "$PROJECT" Program.cs run-poc.sh capture.mjs global.json \
     01-start.png 02-exploit.png 03-result.png \
-    dotnet-info.txt generated-server.log runtime-server.log \
+    dotnet-info.txt generated-server.log generated-browser-server.log runtime-server.log \
     generated-get.html generated-post.html \
     runtime-get.html runtime-post.html runtime-evidence.txt \
     | sort > SHA256SUMS
