@@ -7,8 +7,6 @@ var records = new Dictionary<Guid, BillingRecord>
         "Active"),
 };
 
-const string expectedApiKey = "synthetic-operator-key";
-
 var builder = WebApplication.CreateBuilder(args);
 builder.WebHost.UseUrls(
     Environment.GetEnvironmentVariable("ASPNETCORE_URLS") ??
@@ -85,7 +83,7 @@ static async ValueTask<object?> ApiKeyAndBindingFailureFilter(
     var suppliedApiKey = http.Request.Headers["X-Operator-Key"].ToString();
     if (!string.Equals(
             suppliedApiKey,
-            expectedApiKey,
+            "synthetic-operator-key",
             StringComparison.Ordinal))
     {
         Console.WriteLine(
