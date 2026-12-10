@@ -24,6 +24,24 @@ def main() -> None:
     if not program.exists():
         raise SystemExit(f"missing {program}")
 
+    # Keep SDK selection local to the cloned product. Without this file, dotnet
+    # walks upward into the parent ASP.NET Core research checkout and consumes
+    # that unrelated repository's global.json.
+    (root / "global.json").write_text(
+        json.dumps(
+            {
+                "sdk": {
+                    "version": "10.0.100",
+                    "rollForward": "latestFeature",
+                    "allowPrerelease": False,
+                }
+            },
+            indent=2,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
     source = program.read_text(encoding="utf-8")
     source = replace_once(
         source,
@@ -102,8 +120,9 @@ def main() -> None:
         "product": "microsoft/SimpleL7Proxy",
         "pinned_commit": PINNED_COMMIT,
         "test_only_changes": [
+            "Local global.json added solely to prevent parent-repository SDK selection",
             "OAuth endpoint URLs made configuration-overridable for loopback provider",
-            "one console evidence line added before existing context.Fail call",
+            "One console evidence line added before existing context.Fail call",
             "25 synthetic records added through the product's native disk-history format",
         ],
         "security_logic_changed": False,
