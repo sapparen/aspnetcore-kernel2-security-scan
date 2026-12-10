@@ -10,6 +10,7 @@ attack_seconds=${ATTACK_SECONDS:-120}
 openssl_root=${OPENSSL_ROOT_DIR:-/opt/openssl-3.5.10}
 openssl_bin="$openssl_root/bin/openssl"
 openssl_lib="$openssl_root/lib"
+cert_openssl=/usr/bin/openssl
 
 server_bin="$server_dir/build-release/bin/Release/quicsample"
 probe_bin="$server_bin"
@@ -20,23 +21,27 @@ image_name="msquic-ceiling-server:${GITHUB_RUN_ID:-local}"
 
 mkdir -p "$evidence_dir/control" "$evidence_dir/attack"
 
-for required in docker timeout awk sed grep; do
+for required in docker timeout awk sed grep ldd; do
   command -v "$required" >/dev/null || { echo "missing $required" >&2; exit 1; }
 done
 [[ -x "$openssl_bin" ]] || { echo "missing $openssl_bin" >&2; exit 1; }
+[[ -x "$cert_openssl" ]] || { echo "missing $cert_openssl" >&2; exit 1; }
 for file in "$server_bin" "$probe_bin" "$attacker_bin"; do
   [[ -x "$file" ]] || { echo "missing executable $file" >&2; exit 1; }
 done
 
-"$openssl_bin" version -a > "$evidence_dir/openssl-version.txt"
-"$openssl_bin" req -x509 -newkey rsa:2048 -nodes \
+"$openssl_bin" version -a > "$evidence_dir/msquic-openssl-version.txt"
+"$cert_openssl" version -a > "$evidence_dir/certificate-tool-version.txt"
+"$cert_openssl" req -x509 -newkey rsa:2048 -nodes \
   -keyout "$evidence_dir/server.key" -out "$evidence_dir/server.crt" -days 1 \
   -subj '/CN=localhost' \
   -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' \
-  >"$evidence_dir/openssl.log" 2>&1
+  >"$evidence_dir/certificate-generation.log" 2>&1
 
 LD_LIBRARY_PATH="$server_lib_dir:$openssl_lib" ldd "$server_bin" > "$evidence_dir/server-ldd.txt"
 LD_LIBRARY_PATH="$attacker_lib_dir:$openssl_lib" ldd "$attacker_bin" > "$evidence_dir/attacker-ldd.txt"
+grep -F "$openssl_lib/libssl.so.3" "$evidence_dir/server-ldd.txt"
+grep -F "$openssl_lib/libcrypto.so.3" "$evidence_dir/server-ldd.txt"
 
 cat > "$evidence_dir/Dockerfile" <<'DOCKERFILE'
 FROM ubuntu:24.04
@@ -102,7 +107,6 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM
 
-# Select the smallest memory bound that still starts and serves a clean client.
 selected_limit=''
 for candidate in 64 80 96 128; do
   start_server msquic-ceiling-selection "$candidate"
@@ -119,7 +123,6 @@ done
 [[ -n "$selected_limit" ]] || { echo 'No safe memory limit allowed clean startup' >&2; exit 1; }
 printf 'SELECTED_MEMORY_LIMIT_MB=%s\n' "$selected_limit" > "$evidence_dir/gate-result.txt"
 
-# Matched clean control: same binary, cgroup limit, certificate, network and probes, no attacker.
 start_server msquic-ceiling-control "$selected_limit"
 wait_for_server msquic-ceiling-control "$evidence_dir/control"
 printf 'elapsed_s\tmemory_usage\tprobe_rc\tcontainer_running\n' > "$evidence_dir/control/timeline.tsv"
@@ -144,7 +147,6 @@ docker rm -f msquic-ceiling-control >/dev/null 2>&1 || true
 [[ "$control_probe_failures" -eq 0 ]] || { echo "control probe failures=$control_probe_failures" >&2; exit 1; }
 printf 'CONTROL_PROBE_FAILURES=0\nCONTROL_SURVIVED=true\n' >> "$evidence_dir/gate-result.txt"
 
-# Positive run: identical server bound plus valid QUIC clients that suppress ACK frames after 3 seconds.
 start_server msquic-ceiling-attack "$selected_limit"
 wait_for_server msquic-ceiling-attack "$evidence_dir/attack"
 printf 'elapsed_s\tmemory_usage\tprobe_rc\tcontainer_running\toom_killed\texit_code\n' > "$evidence_dir/attack/timeline.tsv"
@@ -207,7 +209,6 @@ final_exit=$(docker inspect -f '{{.State.ExitCode}}' msquic-ceiling-attack 2>/de
   printf 'SERVICE_LOSS_OBSERVED=%s\n' "$service_loss"
 } >> "$evidence_dir/gate-result.txt"
 
-# A:H gate: clean control survives, attack stops the service, and an ordinary clean client cannot reconnect.
 [[ "$service_loss" == true ]] || { echo 'No service loss within bounded attack window' >&2; exit 1; }
 [[ "$post_loss_probe_rc" != 0 ]] || { echo 'Probe unexpectedly succeeded after service loss' >&2; exit 1; }
 [[ "$final_running" == false ]] || { echo 'Server still running' >&2; exit 1; }
