@@ -1,0 +1,44 @@
+name: RDG AsParameters PRN proxy gate
+
+on:
+  push:
+    branches:
+      - research/rdg-asparams-prn-proxy-20261211
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.101
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Prepare isolated fixture
+        run: |
+          rm -rf /tmp/rdg-asparams-prn-proxy
+          mkdir -p /tmp/rdg-asparams-prn-proxy
+          cp -a .ceiling-research/rdg-asparams-prn-proxy/. /tmp/rdg-asparams-prn-proxy/
+
+      - name: Run PRN reverse-proxy gate
+        working-directory: /tmp/rdg-asparams-prn-proxy
+        run: |
+          chmod +x run-prn-gate.sh
+          ./run-prn-gate.sh
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rdg-asparams-prn-proxy-evidence
+          path: /tmp/rdg-asparams-prn-proxy/evidence
+          if-no-files-found: error
+          retention-days: 14
