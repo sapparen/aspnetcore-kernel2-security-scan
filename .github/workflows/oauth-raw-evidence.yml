@@ -12,8 +12,6 @@ jobs:
   capture:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
-    env:
-      FIXTURE: ${{ runner.temp }}/oauth-raw-capture
     steps:
       - uses: actions/checkout@v4
 
@@ -27,28 +25,28 @@ jobs:
 
       - name: Prepare isolated fixture
         run: |
-          rm -rf "$FIXTURE"
-          mkdir -p "$FIXTURE/evidence"
-          cp .evidence/oauth-raw-capture/OAuthRawCapture.csproj "$FIXTURE/"
-          cp .evidence/oauth-raw-capture/Program.cs "$FIXTURE/"
-          cp .evidence/oauth-raw-capture/capture.mjs "$FIXTURE/"
-          cp .evidence/oauth-raw-capture/global.json "$FIXTURE/"
+          rm -rf /tmp/oauth-raw-capture
+          mkdir -p /tmp/oauth-raw-capture/evidence
+          cp .evidence/oauth-raw-capture/OAuthRawCapture.csproj /tmp/oauth-raw-capture/
+          cp .evidence/oauth-raw-capture/Program.cs /tmp/oauth-raw-capture/
+          cp .evidence/oauth-raw-capture/capture.mjs /tmp/oauth-raw-capture/
+          cp .evidence/oauth-raw-capture/global.json /tmp/oauth-raw-capture/
 
       - name: Build exact target runtime fixture
-        working-directory: ${{ env.FIXTURE }}
+        working-directory: /tmp/oauth-raw-capture
         run: |
           dotnet --info | tee evidence/dotnet-info.txt
           dotnet restore
           dotnet build -c Release --no-restore
 
       - name: Install browser driver
-        working-directory: ${{ env.FIXTURE }}
+        working-directory: /tmp/oauth-raw-capture
         run: |
           npm install --no-audit --no-fund playwright
           npx playwright install --with-deps chromium
 
       - name: Start fixture on loopback
-        working-directory: ${{ env.FIXTURE }}
+        working-directory: /tmp/oauth-raw-capture
         run: |
           ASPNETCORE_URLS=http://127.0.0.1:5100 \
             dotnet exec --fx-version 11.0.1 bin/Release/net11.0/OAuthRawCapture.dll \
@@ -64,12 +62,12 @@ jobs:
           exit 1
 
       - name: Capture raw attacker-view screenshots
-        working-directory: ${{ env.FIXTURE }}
+        working-directory: /tmp/oauth-raw-capture
         run: node capture.mjs
 
       - name: Capture final runtime evidence
         if: always()
-        working-directory: ${{ env.FIXTURE }}
+        working-directory: /tmp/oauth-raw-capture
         run: |
           if [[ -f evidence/server.pid ]]; then
             kill "$(cat evidence/server.pid)" 2>/dev/null || true
@@ -84,6 +82,6 @@ jobs:
         if: always()
         with:
           name: oauth-raw-evidence
-          path: ${{ env.FIXTURE }}/evidence
+          path: /tmp/oauth-raw-capture/evidence
           if-no-files-found: error
           retention-days: 7
