@@ -1,0 +1,234 @@
+name: RDG native 415 terminality replay
+
+on:
+  push:
+    branches:
+      - research/oauth-upload-uplift-20261210
+    paths:
+      - '.evidence/rdg-native-415/**'
+      - '.github/workflows/rdg-native-415.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.101
+
+      - name: Prepare isolated fixture
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/rdg-native-415 /tmp/rdg-native-415-evidence
+          mkdir -p /tmp/rdg-native-415 /tmp/rdg-native-415-evidence
+          cp .evidence/rdg-native-415/RdgNative415.csproj /tmp/rdg-native-415/
+          cp .evidence/rdg-native-415/Program.cs /tmp/rdg-native-415/
+
+      - name: Build exact generated and runtime targets
+        working-directory: /tmp/rdg-native-415
+        run: |
+          set -euo pipefail
+          EVID=/tmp/rdg-native-415-evidence
+          dotnet --info | tee "$EVID/dotnet-info.txt"
+
+          dotnet restore RdgNative415.csproj
+          dotnet build RdgNative415.csproj -c Release --no-restore \
+            -p:RdgEnabled=true \
+            -p:BaseIntermediateOutputPath=obj/generated/ \
+            -o bin/generated
+          dotnet build RdgNative415.csproj -c Release --no-restore \
+            -p:RdgEnabled=false \
+            -p:BaseIntermediateOutputPath=obj/runtime/ \
+            -o bin/runtime
+
+          generated_source=$(find obj/generated -type f -name 'GeneratedRouteBuilderExtensions.g.cs' -print -quit)
+          test -n "$generated_source"
+          cp "$generated_source" "$EVID/GeneratedRouteBuilderExtensions.g.cs"
+          grep -F 'if (ic.HttpContext.Response.StatusCode == 400)' \
+            "$EVID/GeneratedRouteBuilderExtensions.g.cs"
+          grep -F 'StatusCodes.Status415UnsupportedMediaType' \
+            "$EVID/GeneratedRouteBuilderExtensions.g.cs"
+
+          dotnet list RdgNative415.csproj package --include-transitive \
+            | tee "$EVID/package-list.txt"
+
+      - name: Run generated and runtime controls
+        working-directory: /tmp/rdg-native-415
+        run: |
+          set -euo pipefail
+          EVID=/tmp/rdg-native-415-evidence
+          ACTIVE_PID=""
+          ACCOUNT=11111111-1111-1111-1111-111111111111
+
+          cleanup() {
+            if [[ -n "${ACTIVE_PID:-}" ]]; then
+              kill "$ACTIVE_PID" 2>/dev/null || true
+              wait "$ACTIVE_PID" 2>/dev/null || true
+            fi
+          }
+          trap cleanup EXIT
+
+          request() {
+            local name=$1
+            local expected=$2
+            shift 2
+            local status
+            status=$(curl -sS "$@" \
+              -D "$EVID/${name}.headers" \
+              -o "$EVID/${name}.body" \
+              -w '%{http_code}')
+            printf '%s\t%s\t%s\n' "$name" "$status" "$expected" \
+              | tee -a "$EVID/status-matrix.tsv"
+            test "$status" = "$expected"
+          }
+
+          run_mode() {
+            local mode=$1
+            local port=$2
+            local output=$3
+            local base="http://127.0.0.1:${port}"
+            local log="$EVID/${mode}-server.log"
+
+            ASPNETCORE_URLS="$base" \
+              dotnet exec --fx-version 11.0.1 \
+              "$output/RdgNative415.dll" > "$log" 2>&1 &
+            ACTIVE_PID=$!
+
+            local ready=0
+            for _ in $(seq 1 60); do
+              if curl -fsS "$base/health" >/dev/null; then
+                ready=1
+                break
+              fi
+              sleep 1
+            done
+            test "$ready" = "1"
+
+            curl -fsS "$base/state" > "$EVID/${mode}-state-before.json"
+
+            request "${mode}-json-filter-wrong-content-type" 415 \
+              -X POST -H 'Content-Type: text/plain' \
+              --data '{"operation":"rotate"}' \
+              "$base/json-filter/$ACCOUNT"
+
+            request "${mode}-json-filter-malformed-json" 400 \
+              -X POST -H 'Content-Type: application/json' \
+              --data '{"operation":' \
+              "$base/json-filter/$ACCOUNT"
+
+            request "${mode}-json-no-filter-wrong-content-type" 415 \
+              -X POST -H 'Content-Type: text/plain' \
+              --data '{"operation":"rotate"}' \
+              "$base/json-no-filter/$ACCOUNT"
+
+            request "${mode}-json-filter-valid" 200 \
+              -X POST -H 'Content-Type: application/json' \
+              --data '{"operation":"rotate"}' \
+              "$base/json-filter/$ACCOUNT"
+
+            request "${mode}-form-filter-wrong-content-type" 415 \
+              -X POST -H 'Content-Type: application/json' \
+              --data '{"note":"rotate"}' \
+              "$base/form-filter/$ACCOUNT"
+
+            request "${mode}-form-filter-valid" 200 \
+              -X POST -H 'Content-Type: application/x-www-form-urlencoded' \
+              --data 'note=rotate' \
+              "$base/form-filter/$ACCOUNT"
+
+            curl -fsS "$base/state" > "$EVID/${mode}-state-after.json"
+
+            if [[ "$mode" == "generated" ]]; then
+              grep -F '"handlerRan":true' "$EVID/${mode}-json-filter-wrong-content-type.body"
+              grep -F '"commandNull":true' "$EVID/${mode}-json-filter-wrong-content-type.body"
+              grep -F '"handlerRan":true' "$EVID/${mode}-form-filter-wrong-content-type.body"
+              grep -F '"noteNull":true' "$EVID/${mode}-form-filter-wrong-content-type.body"
+              test "$(grep -c 'HANDLER JSON_FILTER' "$log")" = "2"
+              test "$(grep -c 'HANDLER JSON_NO_FILTER' "$log" || true)" = "0"
+              test "$(grep -c 'HANDLER FORM_FILTER' "$log")" = "2"
+              grep -F '"jsonFilter":2' "$EVID/${mode}-state-after.json"
+              grep -F '"jsonNoFilter":0' "$EVID/${mode}-state-after.json"
+              grep -F '"formFilter":2' "$EVID/${mode}-state-after.json"
+            else
+              test ! -s "$EVID/${mode}-json-filter-wrong-content-type.body"
+              test ! -s "$EVID/${mode}-form-filter-wrong-content-type.body"
+              test "$(grep -c 'HANDLER JSON_FILTER' "$log")" = "1"
+              test "$(grep -c 'HANDLER JSON_NO_FILTER' "$log" || true)" = "0"
+              test "$(grep -c 'HANDLER FORM_FILTER' "$log")" = "1"
+              grep -F '"jsonFilter":1' "$EVID/${mode}-state-after.json"
+              grep -F '"jsonNoFilter":0' "$EVID/${mode}-state-after.json"
+              grep -F '"formFilter":1' "$EVID/${mode}-state-after.json"
+            fi
+
+            test ! -s "$EVID/${mode}-json-filter-malformed-json.body"
+            test ! -s "$EVID/${mode}-json-no-filter-wrong-content-type.body"
+
+            kill "$ACTIVE_PID" 2>/dev/null || true
+            wait "$ACTIVE_PID" 2>/dev/null || true
+            ACTIVE_PID=""
+          }
+
+          printf 'case\tactual_status\texpected_status\n' > "$EVID/status-matrix.tsv"
+          run_mode generated 5220 bin/generated
+          run_mode runtime 5221 bin/runtime
+          cat "$EVID/status-matrix.tsv"
+
+      - name: Preserve provenance and claim boundary
+        if: always()
+        run: |
+          set -euo pipefail
+          EVID=/tmp/rdg-native-415-evidence
+          mkdir -p "$EVID"
+          cp .evidence/rdg-native-415/Program.cs "$EVID/Program.cs"
+          cp .evidence/rdg-native-415/RdgNative415.csproj "$EVID/RdgNative415.csproj"
+          cp .github/workflows/rdg-native-415.yml "$EVID/rdg-native-415.yml"
+
+          cat > "$EVID/source-provenance.txt" <<EOF2
+          TARGET_TAG=dotnet/aspnetcore v11.0.1
+          TARGET_COMMIT=eaa350d1b3433cb72cdc1c80529274914e73374e
+          RDG_EMITTER_BLOB_SHA=15381d42c6d4f39bc2cbf32bd668f0b3606955b1
+          RDG_SOURCES_PATH=src/Http/Http.Extensions/gen/Microsoft.AspNetCore.Http.RequestDelegateGenerator/RequestDelegateGeneratorSources.cs
+          RUNTIME_FACTORY_PATH=src/Http/Http.Extensions/src/RequestDelegateFactory.cs
+          PUBLIC_ISSUE=https://github.com/dotnet/aspnetcore/issues/64341
+          FIX_PR=https://github.com/dotnet/aspnetcore/pull/64539
+          HARNESS_REPOSITORY=${GITHUB_REPOSITORY}
+          HARNESS_COMMIT=${GITHUB_SHA}
+          WORKFLOW_RUN=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}
+          EOF2
+
+          cat > "$EVID/claim-boundary.txt" <<'EOF2'
+          VERDICT=GO_NATIVE_TRIGGER_CONTINUE_IMPACT_QUALIFICATION
+          CLAIM=With an ordinary pass-through endpoint filter, RDG invokes JSON and form handlers after native framework binding has already failed with HTTP 415; matched runtime RequestDelegateFactory keeps both failures terminal.
+          ATTACKER_CONTROL=Remote request Content-Type and body bytes; no filter-specific status remapping is required.
+          POSITIVE_CONTROL=Valid JSON and form requests invoke the same handlers in both modes.
+          NEGATIVE_CONTROL_MALFORMED_JSON=A native 400 JSON parse failure remains terminal in generated mode.
+          NEGATIVE_CONTROL_NO_FILTER=A native 415 JSON content-type failure remains terminal when no endpoint-filter pipeline exists.
+          SECURITY_BOUNDARY=This replay proves unexpected handler execution and removes the prior custom 400-to-403 remap prerequisite. A concrete authorization or protected-data sink remains application-dependent and is not inferred from the execution primitive alone.
+          CVSS_CHANGE=NONE
+          REACH_CHANGE=NONE
+          NOVELTY=Variant/bypass of the publicly documented endpoint-filter binding-failure class in issue 64341 and PR 64539, not an independent root cause.
+          EOF2
+
+          (
+            cd "$EVID"
+            find . -maxdepth 1 -type f ! -name SHA256SUMS -print0 \
+              | sort -z \
+              | xargs -0 sha256sum > SHA256SUMS
+          )
+          cat "$EVID/claim-boundary.txt"
+          cat "$EVID/SHA256SUMS"
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rdg-native-415-evidence
+          path: /tmp/rdg-native-415-evidence
+          if-no-files-found: error
+          retention-days: 30
