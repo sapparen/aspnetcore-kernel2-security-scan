@@ -45,14 +45,15 @@ jobs:
           git -C "$PRODUCT_DIR" rev-parse HEAD > "$EVIDENCE_DIR/product-commit.txt"
           git -C "$PRODUCT_DIR" status --short > "$EVIDENCE_DIR/product-status.txt"
           cp "$PRODUCT_DIR/ceiling-research-preparation.json" "$EVIDENCE_DIR/"
-          dotnet --info > "$EVIDENCE_DIR/dotnet-info.txt"
+          (cd "$PRODUCT_DIR" && dotnet --info) > "$EVIDENCE_DIR/dotnet-info.txt"
 
       - name: Build actual CompanionApp
         shell: bash
         run: |
           set -euo pipefail
-          dotnet restore "$PRODUCT_DIR/src/CompanionApp/CompanionApp.csproj"
-          dotnet build "$PRODUCT_DIR/src/CompanionApp/CompanionApp.csproj" \
+          cd "$PRODUCT_DIR"
+          dotnet restore src/CompanionApp/CompanionApp.csproj
+          dotnet build src/CompanionApp/CompanionApp.csproj \
             -c Release --no-restore --nologo
 
       - name: Install browser runtime
@@ -104,9 +105,11 @@ jobs:
           done
           curl -fsS http://127.0.0.1:7001/health >/dev/null
 
-          dotnet run --project "$PRODUCT_DIR/src/CompanionApp/CompanionApp.csproj" \
-            -c Release --no-build --no-launch-profile -- --uionly \
-            > "$EVIDENCE_DIR/companionapp.log" 2>&1 &
+          (
+            cd "$PRODUCT_DIR"
+            exec dotnet run --project src/CompanionApp/CompanionApp.csproj \
+              -c Release --no-build --no-launch-profile -- --uionly
+          ) > "$EVIDENCE_DIR/companionapp.log" 2>&1 &
           app_pid=$!
 
           ready=0
