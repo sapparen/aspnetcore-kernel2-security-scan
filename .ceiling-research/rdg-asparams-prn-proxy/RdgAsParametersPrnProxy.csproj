@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EnableRequestDelegateGenerator Condition="'$(RdgEnabled)' == 'true'">true</EnableRequestDelegateGenerator>
+    <EmitCompilerGeneratedFiles Condition="'$(RdgEnabled)' == 'true'">true</EmitCompilerGeneratedFiles>
+    <DefineConstants Condition="'$(RdgEnabled)' == 'true'">$(DefineConstants);RDG_ENABLED</DefineConstants>
+    <DefaultItemExcludes>$(DefaultItemExcludes);obj/**;bin/**</DefaultItemExcludes>
+  </PropertyGroup>
+</Project>
