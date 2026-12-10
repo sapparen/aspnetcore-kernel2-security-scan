@@ -1,0 +1,175 @@
+name: OAuth upload uplift validation
+
+on:
+  push:
+    branches:
+      - research/oauth-upload-uplift-20261210
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.101
+
+      - name: Prepare isolated fixture and bounded upload volume
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/oauth-upload-uplift /tmp/oauth-uplift-evidence
+          mkdir -p /tmp/oauth-upload-uplift /tmp/oauth-uplift-evidence
+          cp .evidence/oauth-upload-uplift/OAuthUploadUplift.csproj /tmp/oauth-upload-uplift/
+          cp .evidence/oauth-upload-uplift/Program.cs /tmp/oauth-upload-uplift/
+          cp .evidence/oauth-upload-uplift/global.json /tmp/oauth-upload-uplift/
+          sudo mkdir -p /mnt/oauth-uplift
+          sudo mount -t tmpfs -o size=2m,nr_inodes=1024 tmpfs /mnt/oauth-uplift
+          sudo chown "$USER":"$USER" /mnt/oauth-uplift
+          dd if=/dev/zero of=/tmp/chunk-512k.bin bs=64K count=8 status=none
+          dd if=/dev/zero of=/tmp/chunk-16k.bin bs=4K count=4 status=none
+          dd if=/dev/zero of=/tmp/chunk-4k.bin bs=4K count=1 status=none
+          dd if=/dev/zero of=/tmp/legitimate-64k.bin bs=64K count=1 status=none
+          df -k /mnt/oauth-uplift | tee /tmp/oauth-uplift-evidence/volume-before.txt
+
+      - name: Build exact target fixture
+        working-directory: /tmp/oauth-upload-uplift
+        run: |
+          set -euo pipefail
+          dotnet --info | tee /tmp/oauth-uplift-evidence/dotnet-info.txt
+          dotnet restore OAuthUploadUplift.csproj
+          dotnet build OAuthUploadUplift.csproj -c Release --no-restore
+
+      - name: Rejected identity consumes bounded storage
+        working-directory: /tmp/oauth-upload-uplift
+        run: |
+          set -euo pipefail
+          BASE=http://127.0.0.1:5100
+          UPLOAD_ROOT=/mnt/oauth-uplift ASPNETCORE_URLS=$BASE \
+            dotnet exec --fx-version 11.0.1 \
+            bin/Release/net11.0/OAuthUploadUplift.dll \
+            > /tmp/oauth-uplift-evidence/attack-server.log 2>&1 &
+          echo $! > /tmp/oauth-uplift-evidence/server.pid
+          for i in $(seq 1 60); do
+            curl -fsS "$BASE/health" >/dev/null && break
+            sleep 1
+          done
+
+          preauth=$(curl -sS -o /dev/null -w '%{http_code}' -X POST \
+            --data-binary @/tmp/chunk-4k.bin \
+            "$BASE/upload?uploadId=preauth&chunk=1")
+          echo "preauth_status=$preauth" | tee /tmp/oauth-uplift-evidence/preauth.txt
+          test "$preauth" = "302"
+
+          curl -sS -L -c /tmp/oauth-uplift-evidence/attack.jar \
+            -b /tmp/oauth-uplift-evidence/attack.jar \
+            "$BASE/login?returnUrl=%2Fvolume" \
+            -o /tmp/oauth-uplift-evidence/attack-login.json
+          grep -F 'external.user@example.net' /tmp/oauth-uplift-evidence/attack-login.json
+
+          : > /tmp/oauth-uplift-evidence/attack-status.tsv
+          fill_until_failure() {
+            local file=$1
+            local prefix=$2
+            local max=$3
+            local saw_failure=0
+            for i in $(seq 1 "$max"); do
+              status=$(curl -sS \
+                -o "/tmp/oauth-uplift-evidence/${prefix}-${i}.body" \
+                -w '%{http_code}' -X POST \
+                --data-binary "@$file" \
+                -b /tmp/oauth-uplift-evidence/attack.jar \
+                "$BASE/upload?uploadId=${prefix}-${i}&chunk=1")
+              used=$(find /mnt/oauth-uplift -type f -printf '%s\n' | awk '{s+=$1} END {print s+0}')
+              printf '%s\t%s\t%s\n' "$prefix-$i" "$status" "$used" \
+                | tee -a /tmp/oauth-uplift-evidence/attack-status.tsv
+              if [[ "$status" == "507" ]]; then
+                saw_failure=1
+                break
+              fi
+              test "$status" = "200"
+            done
+            test "$saw_failure" = "1"
+          }
+
+          fill_until_failure /tmp/chunk-512k.bin large 10
+          fill_until_failure /tmp/chunk-16k.bin small 32
+          fill_until_failure /tmp/chunk-4k.bin tiny 32
+
+          grep -F 'action=REJECT' /tmp/oauth-uplift-evidence/attack-server.log
+          grep -F 'AuthenticationScheme: Cookies signed in.' /tmp/oauth-uplift-evidence/attack-server.log
+          grep -F 'UPLOAD_CHUNK_WRITTEN user=external.user@example.net' /tmp/oauth-uplift-evidence/attack-server.log
+          grep -F 'UPLOAD_FAILED user=external.user@example.net' /tmp/oauth-uplift-evidence/attack-server.log
+          df -k /mnt/oauth-uplift | tee /tmp/oauth-uplift-evidence/volume-after-attack.txt
+
+          kill "$(cat /tmp/oauth-uplift-evidence/server.pid)" 2>/dev/null || true
+          wait "$(cat /tmp/oauth-uplift-evidence/server.pid)" 2>/dev/null || true
+          sleep 1
+
+      - name: Approved identity is denied the upload function after exhaustion
+        working-directory: /tmp/oauth-upload-uplift
+        run: |
+          set -euo pipefail
+          BASE=http://127.0.0.1:5100
+          OAUTH_TEST_USER=employee UPLOAD_ROOT=/mnt/oauth-uplift ASPNETCORE_URLS=$BASE \
+            dotnet exec --fx-version 11.0.1 \
+            bin/Release/net11.0/OAuthUploadUplift.dll \
+            > /tmp/oauth-uplift-evidence/approved-server.log 2>&1 &
+          echo $! > /tmp/oauth-uplift-evidence/server.pid
+          for i in $(seq 1 60); do
+            curl -fsS "$BASE/health" >/dev/null && break
+            sleep 1
+          done
+
+          curl -sS -L -c /tmp/oauth-uplift-evidence/approved.jar \
+            -b /tmp/oauth-uplift-evidence/approved.jar \
+            "$BASE/login?returnUrl=%2Fvolume" \
+            -o /tmp/oauth-uplift-evidence/approved-login.json
+          grep -F 'employee@corp.invalid' /tmp/oauth-uplift-evidence/approved-login.json
+
+          status=$(curl -sS \
+            -o /tmp/oauth-uplift-evidence/approved-upload.body \
+            -w '%{http_code}' -X POST \
+            --data-binary @/tmp/legitimate-64k.bin \
+            -b /tmp/oauth-uplift-evidence/approved.jar \
+            "$BASE/upload?uploadId=legitimate&chunk=1")
+          echo "approved_upload_status=$status" \
+            | tee /tmp/oauth-uplift-evidence/approved-upload-status.txt
+          test "$status" = "507"
+          grep -F 'action=ALLOW' /tmp/oauth-uplift-evidence/approved-server.log
+          grep -F 'UPLOAD_FAILED user=employee@corp.invalid' /tmp/oauth-uplift-evidence/approved-server.log
+          curl -fsS "$BASE/health" \
+            | tee /tmp/oauth-uplift-evidence/health-after-exhaustion.txt
+
+      - name: Preserve evidence
+        if: always()
+        run: |
+          if [[ -f /tmp/oauth-uplift-evidence/server.pid ]]; then
+            kill "$(cat /tmp/oauth-uplift-evidence/server.pid)" 2>/dev/null || true
+            wait "$(cat /tmp/oauth-uplift-evidence/server.pid)" 2>/dev/null || true
+          fi
+          cp .evidence/oauth-upload-uplift/Program.cs /tmp/oauth-uplift-evidence/Program.cs
+          cp .evidence/oauth-upload-uplift/OAuthUploadUplift.csproj /tmp/oauth-uplift-evidence/
+          {
+            echo 'CLAIM=Rejected identity receives a session and consumes the bounded upload volume.'
+            echo 'CONTROL=Approved identity subsequently receives HTTP 507 for a legitimate upload.'
+            echo 'NEGATIVE=Health endpoint remains responsive; this demonstrates A:L, not total A:H.'
+            echo 'SCOPE=Loopback-only synthetic identities and a 2 MiB tmpfs.'
+          } > /tmp/oauth-uplift-evidence/claim-boundary.txt
+          sha256sum /tmp/oauth-uplift-evidence/* 2>/dev/null | sort \
+            > /tmp/oauth-uplift-evidence/SHA256SUMS || true
+          cat /tmp/oauth-uplift-evidence/attack-status.tsv || true
+          cat /tmp/oauth-uplift-evidence/approved-upload-status.txt || true
+          sudo umount /mnt/oauth-uplift || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oauth-upload-uplift-evidence
+          path: /tmp/oauth-uplift-evidence
+          if-no-files-found: error
+          retention-days: 7
