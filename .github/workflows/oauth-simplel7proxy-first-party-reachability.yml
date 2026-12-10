@@ -1,0 +1,55 @@
+name: OAuth SimpleL7Proxy First-Party Reachability
+
+on:
+  push:
+    branches:
+      - research/severity-uplift-20261210
+    paths:
+      - '.github/workflows/oauth-simplel7proxy-first-party-reachability.yml'
+      - '.research/severity-uplift/oauth-simplel7proxy/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  first-party-reachability:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - name: Check out research harness
+        uses: actions/checkout@v4
+
+      - name: Install .NET 10 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Record toolchain
+        run: |
+          dotnet --info
+          python3 --version
+          curl --version
+
+      - name: Run actual Microsoft app reachability experiment
+        run: |
+          chmod +x .research/severity-uplift/oauth-simplel7proxy/run-first-party-reachability.sh
+          .research/severity-uplift/oauth-simplel7proxy/run-first-party-reachability.sh
+
+      - name: Publish result summary
+        if: always()
+        run: |
+          if [[ -f .research-output/oauth-simplel7proxy/VERDICT.txt ]]; then
+            cat .research-output/oauth-simplel7proxy/VERDICT.txt >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'No final verdict was produced. Inspect workflow.log.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload complete evidence bundle
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: oauth-simplel7proxy-first-party-evidence
+          path: .research-output/oauth-simplel7proxy
+          if-no-files-found: warn
+          retention-days: 30
