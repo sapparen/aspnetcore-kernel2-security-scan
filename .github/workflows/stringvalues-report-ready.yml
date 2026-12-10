@@ -9,8 +9,6 @@ jobs:
   replay:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    env:
-      WORK_DIR: ${{ runner.temp }}/stringvalues-report-ready
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v5
@@ -22,7 +20,8 @@ jobs:
       - name: Build generated and runtime variants
         run: |
           set -euo pipefail
-          rm -rf "$WORK_DIR"
+          WORK_DIR="$RUNNER_TEMP/stringvalues-report-ready"
+          rm -rf "$WORK_DIR" "$GITHUB_WORKSPACE/report-ready-output"
           mkdir -p "$WORK_DIR/generated" "$WORK_DIR/runtime" "$WORK_DIR/evidence"
           cp .report-ready/stringvalues/Program.cs .report-ready/stringvalues/RdgStringValuesPost.csproj "$WORK_DIR/generated/"
           cp .report-ready/stringvalues/Program.cs .report-ready/stringvalues/RdgStringValuesPost.csproj "$WORK_DIR/runtime/"
@@ -37,6 +36,7 @@ jobs:
       - name: Generated replay and raw screenshots
         run: |
           set -euo pipefail
+          WORK_DIR="$RUNNER_TEMP/stringvalues-report-ready"
           cd "$WORK_DIR"
           dotnet exec --fx-version 11.0.1 generated/bin/Release/net11.0/RdgStringValuesPost.dll > evidence/generated-server.log 2>&1 &
           pid=$!
@@ -51,6 +51,7 @@ jobs:
       - name: Matched runtime-factory control
         run: |
           set -euo pipefail
+          WORK_DIR="$RUNNER_TEMP/stringvalues-report-ready"
           cd "$WORK_DIR"
           dotnet exec --fx-version 11.0.1 runtime/bin/Release/net11.0/RdgStringValuesPost.dll > evidence/runtime-server.log 2>&1 &
           pid=$!
@@ -70,6 +71,7 @@ jobs:
       - name: Build evidence bundle
         run: |
           set -euo pipefail
+          WORK_DIR="$RUNNER_TEMP/stringvalues-report-ready"
           cd "$WORK_DIR"
           cp generated/Program.cs generated/RdgStringValuesPost.csproj capture.mjs evidence/
           cp dotnet-info.txt evidence/
@@ -92,9 +94,11 @@ jobs:
             echo 'handler_invoked=false'
           } > evidence/runtime-evidence.txt
           (cd evidence && sha256sum Program.cs RdgStringValuesPost.csproj capture.mjs 01-start.png 02-exploit.png 03-result.png generated-server.log runtime-server.log runtime-evidence.txt > SHA256SUMS)
+          mkdir -p "$GITHUB_WORKSPACE/report-ready-output"
+          cp -a evidence/. "$GITHUB_WORKSPACE/report-ready-output/"
       - uses: actions/upload-artifact@v4
         with:
           name: stringvalues-report-ready-evidence
-          path: ${{ runner.temp }}/stringvalues-report-ready/evidence
+          path: report-ready-output
           if-no-files-found: error
           retention-days: 30
