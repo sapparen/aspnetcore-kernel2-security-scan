@@ -12,9 +12,13 @@ permissions:
 jobs:
   availability-gate:
     runs-on: ubuntu-24.04
-    timeout-minutes: 55
+    timeout-minutes: 70
     env:
       MSQUIC_COMMIT: 52cd4a7521c767edb4f94407e45c4f8db59e017d
+      OPENSSL_TAG: openssl-3.5.10
+      OPENSSL_ROOT_DIR: /opt/openssl-3.5.10
+      PKG_CONFIG_PATH: /opt/openssl-3.5.10/lib/pkgconfig
+      LD_LIBRARY_PATH: /opt/openssl-3.5.10/lib
       SERVER_DIR: ${{ github.workspace }}/_msquic/server
       ATTACKER_DIR: ${{ github.workspace }}/_msquic/attacker
       EVIDENCE_DIR: ${{ github.workspace }}/evidence/msquic-availability
@@ -29,18 +33,33 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build pkg-config \
-            libssl-dev libnuma-dev liblttng-ust-dev \
+            build-essential cmake ninja-build pkg-config perl \
+            libnuma-dev liblttng-ust-dev \
             openssl ca-certificates
           mkdir -p "$EVIDENCE_DIR" "$(dirname "$SERVER_DIR")"
           {
             uname -a
             cmake --version
             gcc --version
-            openssl version -a
             docker version
             docker info
           } > "$EVIDENCE_DIR/environment.txt" 2>&1
+
+      - name: Build pinned OpenSSL 3.5 runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$OPENSSL_TAG" \
+            https://github.com/openssl/openssl.git "$GITHUB_WORKSPACE/_openssl"
+          cd "$GITHUB_WORKSPACE/_openssl"
+          ./Configure linux-x86_64 shared no-tests \
+            --prefix="$OPENSSL_ROOT_DIR" --libdir=lib \
+            > "$EVIDENCE_DIR/openssl-configure.log" 2>&1
+          make -j2 > "$EVIDENCE_DIR/openssl-build.log" 2>&1
+          sudo make install_sw > "$EVIDENCE_DIR/openssl-install.log" 2>&1
+          "$OPENSSL_ROOT_DIR/bin/openssl" version -a \
+            > "$EVIDENCE_DIR/openssl-version.txt"
+          git rev-parse HEAD > "$EVIDENCE_DIR/openssl-commit.txt"
 
       - name: Clone exact server and attacker revisions
         shell: bash
@@ -71,6 +90,7 @@ jobs:
             -DQUIC_BUILD_SHARED=ON
             -DQUIC_TLS_LIB=openssl
             -DQUIC_USE_EXTERNAL_OPENSSL=ON
+            -DOPENSSL_ROOT_DIR="$OPENSSL_ROOT_DIR"
           )
 
           cmake -S "$SERVER_DIR" -B "$SERVER_DIR/build-release" -G Ninja "${common[@]}" \
