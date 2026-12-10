@@ -33,8 +33,23 @@ jobs:
 
       - name: Run actual Microsoft app reachability experiment
         run: |
-          chmod +x .research/severity-uplift/oauth-simplel7proxy/run-first-party-reachability.sh
-          .research/severity-uplift/oauth-simplel7proxy/run-first-party-reachability.sh
+          # Run outside the ASP.NET Core source tree so its repository-level global.json
+          # cannot override the SDK resolver for the nested first-party application.
+          rm -rf /tmp/oauth-simplel7proxy-research
+          mkdir -p /tmp/oauth-simplel7proxy-research
+          cp -a .research /tmp/oauth-simplel7proxy-research/.research
+          chmod +x /tmp/oauth-simplel7proxy-research/.research/severity-uplift/oauth-simplel7proxy/run-first-party-reachability.sh
+          set +e
+          GITHUB_WORKSPACE=/tmp/oauth-simplel7proxy-research \
+            /tmp/oauth-simplel7proxy-research/.research/severity-uplift/oauth-simplel7proxy/run-first-party-reachability.sh
+          rc=$?
+          set -e
+          rm -rf .research-output/oauth-simplel7proxy
+          mkdir -p .research-output
+          if [[ -d /tmp/oauth-simplel7proxy-research/.research-output/oauth-simplel7proxy ]]; then
+            cp -a /tmp/oauth-simplel7proxy-research/.research-output/oauth-simplel7proxy .research-output/
+          fi
+          exit "$rc"
 
       - name: Publish result summary
         if: always()
