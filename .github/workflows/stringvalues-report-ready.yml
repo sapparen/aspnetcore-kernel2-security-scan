@@ -1,0 +1,97 @@
+name: StringValues report-ready replay
+on:
+  push:
+    branches: ["report-ready/stringvalues-*" ]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  replay:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: .report-ready/stringvalues
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: 11.0.101
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build generated and runtime variants
+        run: |
+          set -euo pipefail
+          dotnet --info > dotnet-info.txt
+          dotnet restore RdgStringValuesPost.csproj
+          dotnet build RdgStringValuesPost.csproj -c Release --no-restore \
+            -p:BaseIntermediateOutputPath=obj/generated/ -p:BaseOutputPath=bin/generated/
+          dotnet build RdgStringValuesPost.csproj -c Release --no-restore \
+            -p:UseRuntimeFactory=true \
+            -p:BaseIntermediateOutputPath=obj/runtime/ -p:BaseOutputPath=bin/runtime/
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund playwright >/dev/null
+          npx playwright install --with-deps chromium
+      - name: Generated replay and raw screenshots
+        run: |
+          set -euo pipefail
+          rm -rf evidence && mkdir evidence
+          dotnet exec --fx-version 11.0.1 bin/generated/Release/net11.0/RdgStringValuesPost.dll > evidence/generated-server.log 2>&1 &
+          pid=$!
+          trap 'kill $pid 2>/dev/null || true' EXIT
+          for i in $(seq 1 60); do curl -fsS http://127.0.0.1:5100/health >/dev/null && break; sleep 1; done
+          OUTPUT_DIR="$PWD/evidence" node capture.mjs
+          curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:5100/directory > evidence/preauth-directory-status.txt
+          curl -fsS http://127.0.0.1:5100/state > evidence/generated-state.json
+          kill $pid; wait $pid || true; trap - EXIT
+          grep -F 'ACCESS_GRANT_HANDLER mode=generated' evidence/generated-server.log
+          grep -F 'DIRECTORY_READ mode=generated' evidence/generated-server.log
+      - name: Matched runtime-factory control
+        run: |
+          set -euo pipefail
+          dotnet exec --fx-version 11.0.1 bin/runtime/Release/net11.0/RdgStringValuesPost.dll > evidence/runtime-server.log 2>&1 &
+          pid=$!
+          trap 'kill $pid 2>/dev/null || true' EXIT
+          for i in $(seq 1 60); do curl -fsS http://127.0.0.1:5100/health >/dev/null && break; sleep 1; done
+          jar=$(mktemp)
+          curl -sS -L -c "$jar" -b "$jar" 'http://127.0.0.1:5100/login/reviewer?returnUrl=%2Fdashboard' -o /dev/null
+          code=$(curl -sS -o evidence/runtime-post-body.txt -w '%{http_code}' -c "$jar" -b "$jar" \
+            -X POST -H 'Content-Type: application/x-www-form-urlencoded' \
+            'http://127.0.0.1:5100/admin/access?command=grant:partner')
+          printf '%s\n' "$code" > evidence/runtime-post-status.txt
+          test "$code" = 415
+          curl -fsS http://127.0.0.1:5100/state > evidence/runtime-state.json
+          grep -F '"partnerDirectoryAccess":false' evidence/runtime-state.json
+          if grep -Fq 'ACCESS_GRANT_HANDLER' evidence/runtime-server.log; then exit 1; fi
+          kill $pid; wait $pid || true; trap - EXIT
+      - name: Build evidence bundle
+        run: |
+          set -euo pipefail
+          cp Program.cs RdgStringValuesPost.csproj capture.mjs evidence/
+          cp dotnet-info.txt evidence/
+          {
+            echo 'EVIDENCE_STATUS=FINAL_REPLAY_PASS'
+            echo 'TARGET_SDK=11.0.101'
+            echo 'TARGET_RUNTIME=Microsoft.AspNetCore.App 11.0.1'
+            echo "WORKFLOW_COMMIT=${GITHUB_SHA}"
+            echo 'CAPTURE=three direct Playwright full-page PNGs from one attacker browser context in one replay; no post-processing'
+            echo
+            echo '=== GENERATED EVENTS ==='
+            grep -E 'ACCESS_GRANT_HANDLER|DIRECTORY_(READ|DENIED)' evidence/generated-server.log || true
+            echo
+            echo '=== GENERATED STATE ==='
+            cat evidence/generated-state.json
+            echo
+            echo '=== RUNTIME CONTROL ==='
+            printf 'post_status='; cat evidence/runtime-post-status.txt
+            printf 'state='; cat evidence/runtime-state.json; echo
+            echo 'handler_invoked=false'
+          } > evidence/runtime-evidence.txt
+          (cd evidence && sha256sum Program.cs RdgStringValuesPost.csproj capture.mjs 01-start.png 02-exploit.png 03-result.png generated-server.log runtime-server.log runtime-evidence.txt > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: stringvalues-report-ready-evidence
+          path: .report-ready/stringvalues/evidence
+          if-no-files-found: error
+          retention-days: 30
