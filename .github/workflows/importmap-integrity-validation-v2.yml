@@ -1,0 +1,106 @@
+name: Import-map integrity validation v2
+
+on:
+  push:
+    branches:
+      - research/importmap-integrity-validation-20261211
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - name: Check out source
+        uses: actions/checkout@v4
+
+      - name: Install .NET 11.0.101
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.101
+
+      - name: Reconstruct isolated harness with local SDK pin
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          import json
+          import shutil
+
+          source = Path('.github/workflows/importmap-integrity-validation.yml').read_text()
+          root = Path('importmap-integrity-work')
+          if root.exists():
+              shutil.rmtree(root)
+          (root / 'evidence').mkdir(parents=True)
+
+          targets = [
+              'App/ImportMapIntegrity.csproj',
+              'App/Program.cs',
+              'App/Pages/Index.cshtml',
+              'App/Pages/Index.cshtml.cs',
+              'App/Pages/_ViewImports.cshtml',
+              'test.js',
+          ]
+
+          for target in targets:
+              marker = f"          cat > {target} <<'EOF'\n"
+              start = source.index(marker) + len(marker)
+              end = source.index("\n          EOF", start)
+              block = source[start:end]
+              lines = [line[10:] if line.startswith('          ') else line for line in block.splitlines()]
+              output = root / target
+              output.parent.mkdir(parents=True, exist_ok=True)
+              output.write_text('\n'.join(lines) + '\n')
+
+          (root / 'global.json').write_text(json.dumps({
+              'sdk': {
+                  'version': '11.0.101',
+                  'rollForward': 'latestPatch',
+                  'allowPrerelease': False,
+              }
+          }, indent=2) + '\n')
+          PY
+
+      - name: Build and run isolated product test
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd importmap-integrity-work
+          dotnet --info > evidence/dotnet-info.txt
+          dotnet --list-runtimes > evidence/dotnet-runtimes.txt
+          dotnet restore App/ImportMapIntegrity.csproj
+          dotnet run --project App/ImportMapIntegrity.csproj --configuration Release --urls http://127.0.0.1:5081 > evidence/app.log 2>&1 &
+          APP_PID=$!
+          trap 'kill "$APP_PID" 2>/dev/null || true' EXIT
+          for i in $(seq 1 90); do
+            if curl -fsS 'http://127.0.0.1:5081/?payload=plugin' >/dev/null; then
+              break
+            fi
+            if ! kill -0 "$APP_PID" 2>/dev/null; then
+              cat evidence/app.log
+              exit 1
+            fi
+            sleep 1
+          done
+          npm init -y >/dev/null
+          npm install playwright >/dev/null
+          npx playwright install --with-deps chromium >/dev/null
+          node test.js
+          cp App/Program.cs evidence/Program.cs
+          cp App/Pages/Index.cshtml evidence/Index.cshtml
+          cp App/Pages/Index.cshtml.cs evidence/Index.cshtml.cs
+          cp test.js evidence/browser-test.js
+          cat evidence/runtime-integrity.json
+
+      - name: Upload raw validation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: importmap-integrity-validation-v2
+          path: importmap-integrity-work/evidence
+          if-no-files-found: error
+          retention-days: 7
