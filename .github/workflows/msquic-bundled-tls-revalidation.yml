@@ -1,0 +1,149 @@
+name: MsQuic bundled TLS revalidation
+
+on:
+  push:
+    branches:
+      - report-ready/stringvalues-20261210
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  uaf:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Fetch pinned source
+        run: |
+          set -euo pipefail
+          git clone --recursive https://github.com/microsoft/msquic.git "$RUNNER_TEMP/msquic-uaf"
+          cd "$RUNNER_TEMP/msquic-uaf"
+          git checkout 52cd4a7521c767edb4f94407e45c4f8db59e017d
+          git submodule update --init --recursive
+          curl -fsSL 'https://raw.githubusercontent.com/sapparen/msquic/validation/msquic-replay-20261210/.validation/uaf-reproducer.patch' -o /tmp/uaf.patch
+          git apply --check /tmp/uaf.patch
+          git apply /tmp/uaf.patch
+      - name: Build release with bundled TLS
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/msquic-uaf"
+          cmake -S . -B build-release -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DQUIC_TLS_LIB=openssl \
+            -DQUIC_BUILD_TEST=ON \
+            -DQUIC_BUILD_TOOLS=OFF \
+            -DQUIC_BUILD_PERF=OFF
+          cmake --build build-release -j2 --target msquictest
+      - name: Confirm release crash and matched control
+        run: |
+          set -euo pipefail
+          mkdir -p "$GITHUB_WORKSPACE/evidence-uaf"
+          cd "$RUNNER_TEMP/msquic-uaf"
+          set +e
+          ./build-release/bin/Release/msquictest \
+            --gtest_filter=Basic.AutoAcceptLastConnectionAfterPeerShutdown \
+            --gtest_color=no > "$GITHUB_WORKSPACE/evidence-uaf/release-positive.txt" 2>&1
+          status=$?
+          set -e
+          echo "$status" > "$GITHUB_WORKSPACE/evidence-uaf/release-exit-status.txt"
+          test "$status" = 139
+          MSQUIC_RESEARCH_ACCESS_BEFORE_SHUTDOWN=1 \
+            ./build-release/bin/Release/msquictest \
+            --gtest_filter=Basic.AutoAcceptLastConnectionAfterPeerShutdown \
+            --gtest_color=no > "$GITHUB_WORKSPACE/evidence-uaf/pre-shutdown-control.txt" 2>&1
+      - name: Build sanitizer confirmation
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/msquic-uaf"
+          cmake -S . -B build-asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DQUIC_TLS_LIB=openssl \
+            -DQUIC_BUILD_TEST=ON \
+            -DQUIC_BUILD_TOOLS=OFF \
+            -DQUIC_BUILD_PERF=OFF \
+            -DQUIC_ENABLE_ASAN=ON \
+            -DQUIC_ENABLE_UBSAN=ON
+          cmake --build build-asan -j2 --target msquictest
+      - name: Confirm heap UAF and pointer-clear control
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/msquic-uaf"
+          set +e
+          ASAN_OPTIONS=abort_on_error=1:detect_leaks=0 \
+          UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+            ./build-asan/bin/Debug/msquictest \
+            --gtest_filter=Basic.AutoAcceptLastConnectionAfterPeerShutdown \
+            --gtest_color=no > "$GITHUB_WORKSPACE/evidence-uaf/asan-positive.txt" 2>&1
+          status=$?
+          set -e
+          echo "$status" > "$GITHUB_WORKSPACE/evidence-uaf/asan-exit-status.txt"
+          grep -F 'AddressSanitizer: heap-use-after-free' "$GITHUB_WORKSPACE/evidence-uaf/asan-positive.txt"
+          grep -F 'MsQuicConnection::GetStatistics' "$GITHUB_WORKSPACE/evidence-uaf/asan-positive.txt"
+          grep -F 'MsQuicConnection::MsQuicCallback' "$GITHUB_WORKSPACE/evidence-uaf/asan-positive.txt"
+          grep -F 'MsQuicAutoAcceptListener::ListenerCallback' "$GITHUB_WORKSPACE/evidence-uaf/asan-positive.txt"
+          MSQUIC_RESEARCH_CLEAR_LAST_CONNECTION=1 \
+            ./build-asan/bin/Debug/msquictest \
+            --gtest_filter=Basic.AutoAcceptLastConnectionAfterPeerShutdown \
+            --gtest_color=no > "$GITHUB_WORKSPACE/evidence-uaf/clear-pointer-control.txt" 2>&1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: msquic-uaf-bundled-tls-revalidation
+          path: evidence-uaf
+          if-no-files-found: error
+          retention-days: 14
+
+  ack-retention:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Fetch clean server and patched attacker trees
+        run: |
+          set -euo pipefail
+          git clone --recursive https://github.com/microsoft/msquic.git "$RUNNER_TEMP/msquic-server"
+          cd "$RUNNER_TEMP/msquic-server"
+          git checkout 52cd4a7521c767edb4f94407e45c4f8db59e017d
+          git submodule update --init --recursive
+          cp -a "$RUNNER_TEMP/msquic-server" "$RUNNER_TEMP/msquic-attacker"
+          cd "$RUNNER_TEMP/msquic-attacker"
+          curl -fsSL 'https://raw.githubusercontent.com/sapparen/msquic/validation/msquic-replay-20261210/.validation/ack-attacker.patch' -o /tmp/ack.patch
+          git apply --check /tmp/ack.patch
+          git apply /tmp/ack.patch
+          curl -fsSL 'https://raw.githubusercontent.com/sapparen/msquic/validation/msquic-replay-20261210/.validation/run-ack-replay.py' -o /tmp/run-ack-replay.py
+      - name: Build release with bundled TLS
+        run: |
+          set -euo pipefail
+          for tree in "$RUNNER_TEMP/msquic-server" "$RUNNER_TEMP/msquic-attacker"; do
+            cmake -S "$tree" -B "$tree/build-release" -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DQUIC_BUILD_TEST=OFF \
+              -DQUIC_BUILD_TOOLS=ON \
+              -DQUIC_BUILD_SHARED=ON \
+              -DQUIC_TLS_LIB=openssl
+            cmake --build "$tree/build-release" -j2 --target quicsample
+          done
+      - name: Run bounded replay and verify growth
+        run: |
+          set -euo pipefail
+          python3 /tmp/run-ack-replay.py \
+            "$RUNNER_TEMP/msquic-server" \
+            "$RUNNER_TEMP/msquic-attacker" \
+            "$GITHUB_WORKSPACE/evidence-ack"
+          python3 - <<'PY'
+          from pathlib import Path
+          rows=[]
+          for line in Path('evidence-ack/metrics.tsv').read_text().splitlines()[1:]:
+              t,rss,data=map(int,line.split('\t'))
+              rows.append((t,rss,data))
+          assert len(rows) >= 6, rows
+          assert all(rows[i+1][1] > rows[i][1] for i in range(len(rows)-1)), rows
+          growth=rows[-1][1]-rows[0][1]
+          assert growth > 25000, growth
+          print('RSS_GROWTH_KB', growth)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: msquic-ack-bundled-tls-revalidation
+          path: evidence-ack
+          if-no-files-found: error
+          retention-days: 14
