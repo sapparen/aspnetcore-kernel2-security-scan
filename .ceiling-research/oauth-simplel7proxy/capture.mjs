@@ -51,13 +51,31 @@ try {
     throw new Error(`Expected 25 product history records, found ${await rows.count()}.`);
   }
 
-  // HistoryPage deliberately opens RequestDetailsPopup after a 1.5 s hover.
+  // Wait until the product's own JS listener has registered on HistoryTable.
+  await page.waitForFunction(() => {
+    const root = document.querySelector('.table-responsive');
+    return Boolean(window.requestDetailsPopup && root && root._requestDetailsPopupRegistered === true);
+  }, null, { timeout: 15_000 });
+
   const firstRow = rows.first();
   await firstRow.scrollIntoViewIfNeeded();
-  await firstRow.hover();
-  await page.waitForTimeout(1800);
+  await firstRow.evaluate(row => {
+    const rect = row.getBoundingClientRect();
+    row.dispatchEvent(new MouseEvent('click', {
+      bubbles: true,
+      cancelable: true,
+      clientX: rect.left + Math.min(40, rect.width / 2),
+      clientY: rect.top + Math.min(20, rect.height / 2),
+      view: window,
+    }));
+  });
+
   const details = firstRow.locator('.request-details-panel');
-  await details.waitFor({ state: 'visible', timeout: 10_000 });
+  await page.waitForFunction(
+    panel => panel instanceof HTMLElement && getComputedStyle(panel).display !== 'none',
+    await details.elementHandle(),
+    { timeout: 10_000 },
+  );
   const detailsText = await details.innerText();
   if (!detailsText.includes('SYNTHETIC_ORG_EXPORT_')) {
     throw new Error('Full saved response content was not exposed in the product history details panel.');
@@ -76,10 +94,10 @@ try {
     const count = await deleteButtons.count();
     if (count === 0) break;
 
-    await deleteButtons.first().click({ force: true });
+    await deleteButtons.first().click();
     const confirm = page.locator('button.history-delete.confirm').first();
-    await confirm.waitFor({ state: 'attached' });
-    await confirm.click({ force: true });
+    await confirm.waitFor({ state: 'visible', timeout: 10_000 });
+    await confirm.click();
     await page.waitForFunction(
       ({ selector, expected }) => document.querySelectorAll(selector).length === expected,
       { selector, expected: count - 1 },
