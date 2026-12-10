@@ -11,7 +11,7 @@ permissions:
 jobs:
   capture:
     runs-on: ubuntu-24.04
-    timeout-minutes: 35
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
 
@@ -19,13 +19,14 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build pkg-config libssl-dev \
+            build-essential cmake ninja-build pkg-config perl \
             xvfb xterm imagemagick fonts-dejavu-core
 
-      - name: Fetch exact MsQuic revision
+      - name: Fetch exact MsQuic revision and pinned TLS dependencies
         run: |
           git clone https://github.com/microsoft/msquic.git /tmp/msquic-server
           git -C /tmp/msquic-server checkout 52cd4a7521c767edb4f94407e45c4f8db59e017d
+          git -C /tmp/msquic-server submodule update --init --recursive
           cp -a /tmp/msquic-server /tmp/msquic-client
           git -C /tmp/msquic-client apply "$GITHUB_WORKSPACE/.evidence/msquic-raw-capture/client.patch"
           git -C /tmp/msquic-server status --short
@@ -40,7 +41,7 @@ jobs:
             -DQUIC_BUILD_TOOLS=ON
             -DQUIC_BUILD_SHARED=ON
             -DQUIC_TLS_LIB=openssl
-            -DQUIC_USE_EXTERNAL_OPENSSL=ON
+            -DQUIC_USE_EXTERNAL_OPENSSL=OFF
           )
           cmake -S /tmp/msquic-server -B /tmp/msquic-server/build-release "${common_flags[@]}"
           cmake --build /tmp/msquic-server/build-release --target quicsample -j2
