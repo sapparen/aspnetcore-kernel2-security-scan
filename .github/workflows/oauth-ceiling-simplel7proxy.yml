@@ -15,7 +15,7 @@ jobs:
     timeout-minutes: 55
     env:
       PRODUCT_COMMIT: 64c702ff2738026440eb6a8ad3360f5a374e000e
-      PRODUCT_DIR: ${{ runner.temp }}/SimpleL7Proxy
+      PRODUCT_DIR: /tmp/SimpleL7Proxy
       EVIDENCE_DIR: ${{ github.workspace }}/evidence/oauth-simplel7proxy
       APP_BASE_URL: http://127.0.0.1:5259
 
@@ -37,6 +37,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          rm -rf "$PRODUCT_DIR"
           mkdir -p "$(dirname "$PRODUCT_DIR")" "$EVIDENCE_DIR"
           git clone --filter=blob:none https://github.com/microsoft/SimpleL7Proxy.git "$PRODUCT_DIR"
           git -C "$PRODUCT_DIR" checkout --detach "$PRODUCT_COMMIT"
