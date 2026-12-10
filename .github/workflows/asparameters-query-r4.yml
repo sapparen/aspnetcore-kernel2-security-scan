@@ -30,8 +30,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          chmod +x .ceiling-research/asparameters-query-r4/run-query-r4-gate.sh
-          .ceiling-research/asparameters-query-r4/run-query-r4-gate.sh \
+          workdir="$RUNNER_TEMP/asparameters-query-r4"
+          rm -rf "$workdir"
+          mkdir -p "$workdir"
+          cp -a "$GITHUB_WORKSPACE/.ceiling-research/asparameters-query-r4/." "$workdir/"
+          chmod +x "$workdir/run-query-r4-gate.sh"
+          "$workdir/run-query-r4-gate.sh" \
             "$GITHUB_WORKSPACE/evidence/asparameters-query-r4"
           cat "$GITHUB_WORKSPACE/evidence/asparameters-query-r4/QUERY_R4_VALIDATION_EVIDENCE.txt"
           grep -F 'EVIDENCE_STATUS=PASS' \
