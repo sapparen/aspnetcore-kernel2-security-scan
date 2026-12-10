@@ -1,0 +1,38 @@
+name: RDG AsParameters triage evidence
+
+on:
+  push:
+    branches:
+      - evidence/rdg-asparams-triage-20261210
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.101
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run final generated/runtime replay
+        working-directory: .evidence/rdg-asparams-triage
+        run: |
+          chmod +x run-poc.sh
+          ./run-poc.sh
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rdg-asparams-triage-evidence
+          path: .evidence/rdg-asparams-triage/evidence
+          if-no-files-found: error
+          retention-days: 7
