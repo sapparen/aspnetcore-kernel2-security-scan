@@ -1,104 +1,149 @@
-name: StringValues report-ready replay
+name: MsQuic isolated revalidation
+
 on:
   push:
     branches: ["report-ready/stringvalues-*" ]
   workflow_dispatch:
+
 permissions:
   contents: read
+
 jobs:
-  replay:
+  uaf:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 60
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-dotnet@v5
-        with:
-          dotnet-version: 11.0.101
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - name: Build generated and runtime variants
+      - name: Fetch pinned MsQuic and validation patch
         run: |
           set -euo pipefail
-          WORK_DIR="$RUNNER_TEMP/stringvalues-report-ready"
-          rm -rf "$WORK_DIR" "$GITHUB_WORKSPACE/report-ready-output"
-          mkdir -p "$WORK_DIR/generated" "$WORK_DIR/runtime" "$WORK_DIR/evidence"
-          cp .report-ready/stringvalues/Program.cs .report-ready/stringvalues/RdgStringValuesPost.csproj "$WORK_DIR/generated/"
-          cp .report-ready/stringvalues/Program.cs .report-ready/stringvalues/RdgStringValuesPost.csproj "$WORK_DIR/runtime/"
-          cp .report-ready/stringvalues/capture.mjs "$WORK_DIR/"
-          cd "$WORK_DIR"
-          dotnet --info > dotnet-info.txt
-          (cd generated && dotnet restore RdgStringValuesPost.csproj && dotnet build RdgStringValuesPost.csproj -c Release --no-restore)
-          (cd runtime && dotnet restore RdgStringValuesPost.csproj -p:UseRuntimeFactory=true && dotnet build RdgStringValuesPost.csproj -c Release --no-restore -p:UseRuntimeFactory=true)
-          npm init -y >/dev/null
-          npm install --no-audit --no-fund playwright >/dev/null
-          npx playwright install --with-deps chromium
-      - name: Generated replay and raw screenshots
+          git clone --recursive https://github.com/microsoft/msquic.git "$RUNNER_TEMP/msquic-uaf"
+          cd "$RUNNER_TEMP/msquic-uaf"
+          git checkout 52cd4a7521c767edb4f94407e45c4f8db59e017d
+          git submodule update --init --recursive
+          curl -fsSL 'https://raw.githubusercontent.com/sapparen/msquic/validation/msquic-replay-20261210/.validation/uaf-reproducer.patch' -o /tmp/uaf.patch
+          git apply /tmp/uaf.patch
+      - name: Build ordinary release test
         run: |
           set -euo pipefail
-          WORK_DIR="$RUNNER_TEMP/stringvalues-report-ready"
-          cd "$WORK_DIR"
-          dotnet exec --fx-version 11.0.1 generated/bin/Release/net11.0/RdgStringValuesPost.dll > evidence/generated-server.log 2>&1 &
-          pid=$!
-          trap 'kill $pid 2>/dev/null || true' EXIT
-          for i in $(seq 1 60); do curl -fsS http://127.0.0.1:5100/health >/dev/null && break; sleep 1; done
-          OUTPUT_DIR="$WORK_DIR/evidence" node capture.mjs
-          curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:5100/directory > evidence/preauth-directory-status.txt
-          curl -fsS http://127.0.0.1:5100/state > evidence/generated-state.json
-          kill $pid; wait $pid || true; trap - EXIT
-          grep -F 'ACCESS_GRANT_HANDLER mode=generated' evidence/generated-server.log
-          grep -F 'DIRECTORY_READ mode=generated' evidence/generated-server.log
-      - name: Matched runtime-factory control
+          cd "$RUNNER_TEMP/msquic-uaf"
+          cmake -S . -B build-release -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DQUIC_TLS_LIB=openssl \
+            -DQUIC_USE_EXTERNAL_OPENSSL=ON \
+            -DQUIC_BUILD_TEST=ON \
+            -DQUIC_BUILD_TOOLS=OFF \
+            -DQUIC_BUILD_PERF=OFF
+          cmake --build build-release -j2 --target msquictest
+      - name: Confirm release crash and pre-shutdown control
         run: |
           set -euo pipefail
-          WORK_DIR="$RUNNER_TEMP/stringvalues-report-ready"
-          cd "$WORK_DIR"
-          dotnet exec --fx-version 11.0.1 runtime/bin/Release/net11.0/RdgStringValuesPost.dll > evidence/runtime-server.log 2>&1 &
-          pid=$!
-          trap 'kill $pid 2>/dev/null || true' EXIT
-          for i in $(seq 1 60); do curl -fsS http://127.0.0.1:5100/health >/dev/null && break; sleep 1; done
-          jar=$(mktemp)
-          curl -sS -L -c "$jar" -b "$jar" 'http://127.0.0.1:5100/login/reviewer?returnUrl=%2Fdashboard' -o /dev/null
-          code=$(curl -sS -o evidence/runtime-post-body.txt -w '%{http_code}' -c "$jar" -b "$jar" \
-            -X POST -H 'Content-Type: application/x-www-form-urlencoded' \
-            'http://127.0.0.1:5100/admin/access?command=grant:partner')
-          printf '%s\n' "$code" > evidence/runtime-post-status.txt
-          test "$code" = 415
-          curl -fsS http://127.0.0.1:5100/state > evidence/runtime-state.json
-          grep -F '"partnerDirectoryAccess":false' evidence/runtime-state.json
-          if grep -Fq 'ACCESS_GRANT_HANDLER' evidence/runtime-server.log; then exit 1; fi
-          kill $pid; wait $pid || true; trap - EXIT
-      - name: Build evidence bundle
+          mkdir -p "$GITHUB_WORKSPACE/evidence-uaf"
+          cd "$RUNNER_TEMP/msquic-uaf"
+          set +e
+          ./build-release/bin/Release/msquictest \
+            --gtest_filter=Basic.AutoAcceptLastConnectionAfterPeerShutdown \
+            --gtest_color=no > "$GITHUB_WORKSPACE/evidence-uaf/release-positive.txt" 2>&1
+          status=$?
+          set -e
+          echo "$status" > "$GITHUB_WORKSPACE/evidence-uaf/release-exit-status.txt"
+          test "$status" = 139
+          MSQUIC_RESEARCH_ACCESS_BEFORE_SHUTDOWN=1 \
+            ./build-release/bin/Release/msquictest \
+            --gtest_filter=Basic.AutoAcceptLastConnectionAfterPeerShutdown \
+            --gtest_color=no > "$GITHUB_WORKSPACE/evidence-uaf/pre-shutdown-control.txt" 2>&1
+      - name: Build sanitizer confirmation
         run: |
           set -euo pipefail
-          WORK_DIR="$RUNNER_TEMP/stringvalues-report-ready"
-          cd "$WORK_DIR"
-          cp generated/Program.cs generated/RdgStringValuesPost.csproj capture.mjs evidence/
-          cp dotnet-info.txt evidence/
-          {
-            echo 'EVIDENCE_STATUS=FINAL_REPLAY_PASS'
-            echo 'TARGET_SDK=11.0.101'
-            echo 'TARGET_RUNTIME=Microsoft.AspNetCore.App 11.0.1'
-            echo "WORKFLOW_COMMIT=${GITHUB_SHA}"
-            echo 'CAPTURE=three direct Playwright full-page PNGs from one attacker browser context in one replay; no post-processing'
-            echo
-            echo '=== GENERATED EVENTS ==='
-            grep -E 'ACCESS_GRANT_HANDLER|DIRECTORY_(READ|DENIED)' evidence/generated-server.log || true
-            echo
-            echo '=== GENERATED STATE ==='
-            cat evidence/generated-state.json
-            echo
-            echo '=== RUNTIME CONTROL ==='
-            printf 'post_status='; cat evidence/runtime-post-status.txt
-            printf 'state='; cat evidence/runtime-state.json; echo
-            echo 'handler_invoked=false'
-          } > evidence/runtime-evidence.txt
-          (cd evidence && sha256sum Program.cs RdgStringValuesPost.csproj capture.mjs 01-start.png 02-exploit.png 03-result.png generated-server.log runtime-server.log runtime-evidence.txt > SHA256SUMS)
-          mkdir -p "$GITHUB_WORKSPACE/report-ready-output"
-          cp -a evidence/. "$GITHUB_WORKSPACE/report-ready-output/"
+          cd "$RUNNER_TEMP/msquic-uaf"
+          cmake -S . -B build-asan -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DQUIC_TLS_LIB=openssl \
+            -DQUIC_USE_EXTERNAL_OPENSSL=ON \
+            -DQUIC_BUILD_TEST=ON \
+            -DQUIC_BUILD_TOOLS=OFF \
+            -DQUIC_BUILD_PERF=OFF \
+            -DQUIC_ENABLE_ASAN=ON \
+            -DQUIC_ENABLE_UBSAN=ON
+          cmake --build build-asan -j2 --target msquictest
+      - name: Confirm UAF and pointer-clear control
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/msquic-uaf"
+          set +e
+          ASAN_OPTIONS=abort_on_error=1:detect_leaks=0 \
+          UBSAN_OPTIONS=halt_on_error=1:print_stacktrace=1 \
+            ./build-asan/bin/Debug/msquictest \
+            --gtest_filter=Basic.AutoAcceptLastConnectionAfterPeerShutdown \
+            --gtest_color=no > "$GITHUB_WORKSPACE/evidence-uaf/asan-positive.txt" 2>&1
+          status=$?
+          set -e
+          echo "$status" > "$GITHUB_WORKSPACE/evidence-uaf/asan-exit-status.txt"
+          grep -F 'AddressSanitizer: heap-use-after-free' "$GITHUB_WORKSPACE/evidence-uaf/asan-positive.txt"
+          grep -F 'MsQuicConnection::GetStatistics' "$GITHUB_WORKSPACE/evidence-uaf/asan-positive.txt"
+          grep -F 'MsQuicConnection::MsQuicCallback' "$GITHUB_WORKSPACE/evidence-uaf/asan-positive.txt"
+          grep -F 'MsQuicAutoAcceptListener::ListenerCallback' "$GITHUB_WORKSPACE/evidence-uaf/asan-positive.txt"
+          MSQUIC_RESEARCH_CLEAR_LAST_CONNECTION=1 \
+            ./build-asan/bin/Debug/msquictest \
+            --gtest_filter=Basic.AutoAcceptLastConnectionAfterPeerShutdown \
+            --gtest_color=no > "$GITHUB_WORKSPACE/evidence-uaf/clear-pointer-control.txt" 2>&1
       - uses: actions/upload-artifact@v4
         with:
-          name: stringvalues-report-ready-evidence
-          path: report-ready-output
+          name: msquic-uaf-revalidation
+          path: evidence-uaf
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 14
+
+  ack-retention:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Fetch pinned clean server and patched peer
+        run: |
+          set -euo pipefail
+          git clone --recursive https://github.com/microsoft/msquic.git "$RUNNER_TEMP/msquic-server"
+          cd "$RUNNER_TEMP/msquic-server"
+          git checkout 52cd4a7521c767edb4f94407e45c4f8db59e017d
+          git submodule update --init --recursive
+          cp -a "$RUNNER_TEMP/msquic-server" "$RUNNER_TEMP/msquic-attacker"
+          cd "$RUNNER_TEMP/msquic-attacker"
+          curl -fsSL 'https://raw.githubusercontent.com/sapparen/msquic/validation/msquic-replay-20261210/.validation/ack-attacker.patch' -o /tmp/ack.patch
+          git apply /tmp/ack.patch
+          curl -fsSL 'https://raw.githubusercontent.com/sapparen/msquic/validation/msquic-replay-20261210/.validation/run-ack-replay.py' -o /tmp/run-ack-replay.py
+      - name: Build unmodified server and patched peer
+        run: |
+          set -euo pipefail
+          for tree in "$RUNNER_TEMP/msquic-server" "$RUNNER_TEMP/msquic-attacker"; do
+            cmake -S "$tree" -B "$tree/build-release" -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DQUIC_BUILD_TEST=OFF \
+              -DQUIC_BUILD_TOOLS=ON \
+              -DQUIC_BUILD_SHARED=ON \
+              -DQUIC_TLS_LIB=openssl \
+              -DQUIC_USE_EXTERNAL_OPENSSL=ON
+            cmake --build "$tree/build-release" -j2 --target quicsample
+          done
+      - name: Run bounded replay and verify monotonic growth
+        run: |
+          set -euo pipefail
+          python3 /tmp/run-ack-replay.py \
+            "$RUNNER_TEMP/msquic-server" \
+            "$RUNNER_TEMP/msquic-attacker" \
+            "$GITHUB_WORKSPACE/evidence-ack"
+          python3 - <<'PY'
+          from pathlib import Path
+          rows=[]
+          for line in Path('evidence-ack/metrics.tsv').read_text().splitlines()[1:]:
+              t,rss,data=map(int,line.split('\t'))
+              rows.append((t,rss,data))
+          assert len(rows) >= 6, rows
+          assert all(rows[i+1][1] > rows[i][1] for i in range(len(rows)-1)), rows
+          growth=rows[-1][1]-rows[0][1]
+          assert growth > 25000, growth
+          print('RSS_GROWTH_KB', growth)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: msquic-ack-revalidation
+          path: evidence-ack
+          if-no-files-found: error
+          retention-days: 14
