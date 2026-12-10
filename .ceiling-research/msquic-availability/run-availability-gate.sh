@@ -7,6 +7,9 @@ evidence_dir=${3:?}
 client_count=${CLIENT_COUNT:-20}
 control_seconds=${CONTROL_SECONDS:-45}
 attack_seconds=${ATTACK_SECONDS:-120}
+openssl_root=${OPENSSL_ROOT_DIR:-/opt/openssl-3.5.10}
+openssl_bin="$openssl_root/bin/openssl"
+openssl_lib="$openssl_root/lib"
 
 server_bin="$server_dir/build-release/bin/Release/quicsample"
 probe_bin="$server_bin"
@@ -17,29 +20,31 @@ image_name="msquic-ceiling-server:${GITHUB_RUN_ID:-local}"
 
 mkdir -p "$evidence_dir/control" "$evidence_dir/attack"
 
-for required in docker openssl timeout awk sed grep; do
+for required in docker timeout awk sed grep; do
   command -v "$required" >/dev/null || { echo "missing $required" >&2; exit 1; }
 done
+[[ -x "$openssl_bin" ]] || { echo "missing $openssl_bin" >&2; exit 1; }
 for file in "$server_bin" "$probe_bin" "$attacker_bin"; do
   [[ -x "$file" ]] || { echo "missing executable $file" >&2; exit 1; }
 done
 
-openssl req -x509 -newkey rsa:2048 -nodes \
+"$openssl_bin" version -a > "$evidence_dir/openssl-version.txt"
+"$openssl_bin" req -x509 -newkey rsa:2048 -nodes \
   -keyout "$evidence_dir/server.key" -out "$evidence_dir/server.crt" -days 1 \
   -subj '/CN=localhost' \
   -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' \
   >"$evidence_dir/openssl.log" 2>&1
 
-ldd "$server_bin" > "$evidence_dir/server-ldd.txt"
-ldd "$attacker_bin" > "$evidence_dir/attacker-ldd.txt"
+LD_LIBRARY_PATH="$server_lib_dir:$openssl_lib" ldd "$server_bin" > "$evidence_dir/server-ldd.txt"
+LD_LIBRARY_PATH="$attacker_lib_dir:$openssl_lib" ldd "$attacker_bin" > "$evidence_dir/attacker-ldd.txt"
 
 cat > "$evidence_dir/Dockerfile" <<'DOCKERFILE'
 FROM ubuntu:24.04
 RUN apt-get update \
  && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-      ca-certificates libssl3t64 libnuma1 \
+      ca-certificates libnuma1 \
  && rm -rf /var/lib/apt/lists/*
-ENV LD_LIBRARY_PATH=/work/build-release/bin/Release
+ENV LD_LIBRARY_PATH=/work/build-release/bin/Release:/opt/openssl-3.5.10/lib
 ENTRYPOINT ["/work/build-release/bin/Release/quicsample"]
 DOCKERFILE
 
@@ -49,7 +54,7 @@ docker build -t "$image_name" -f "$evidence_dir/Dockerfile" "$evidence_dir" \
 run_probe() {
   local log=$1
   set +e
-  timeout 12s env LD_LIBRARY_PATH="$server_lib_dir" \
+  timeout 12s env LD_LIBRARY_PATH="$server_lib_dir:$openssl_lib" \
     "$probe_bin" -client -unsecure -target:localhost >"$log" 2>&1
   local rc=$?
   set -e
@@ -67,6 +72,7 @@ start_server() {
     --memory-swap "${limit_mb}m" \
     -v "$server_dir:/work:ro" \
     -v "$evidence_dir:/evidence:ro" \
+    -v "$openssl_root:/opt/openssl-3.5.10:ro" \
     "$image_name" \
     -server -cert_file:/evidence/server.crt -key_file:/evidence/server.key \
     >/dev/null
@@ -149,7 +155,7 @@ for index in $(seq 1 "$client_count"); do
   [[ "$index" -eq 1 ]] && log="$evidence_dir/attack/attacker-client-1.log"
   MSQUIC_RESEARCH_SUPPRESS_ACKS=1 \
     timeout "${attack_seconds}s" \
-    env LD_LIBRARY_PATH="$attacker_lib_dir" \
+    env LD_LIBRARY_PATH="$attacker_lib_dir:$openssl_lib" \
     "$attacker_bin" -client -unsecure -target:localhost -keep_alive_ms:1 \
     >"$log" 2>&1 &
   attack_pids="$attack_pids $!"
