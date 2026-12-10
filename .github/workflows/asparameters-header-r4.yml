@@ -1,0 +1,53 @@
+name: RDG AsParameters header multi-instance reach
+
+on:
+  push:
+    branches:
+      - research/asparameters-header-r4-20261210
+    paths:
+      - ".ceiling-research/asparameters-header-r4/**"
+      - ".github/workflows/asparameters-header-r4.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  header-source-r4-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout research harness
+        uses: actions/checkout@v4
+
+      - name: Install exact .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.101
+
+      - name: Run generated/runtime multi-instance gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          workdir="$RUNNER_TEMP/asparameters-header-r4"
+          rm -rf "$workdir"
+          mkdir -p "$workdir"
+          cp -a "$GITHUB_WORKSPACE/.ceiling-research/asparameters-header-r4/." "$workdir/"
+          chmod +x "$workdir/run-header-r4-gate.sh"
+          "$workdir/run-header-r4-gate.sh" \
+            "$GITHUB_WORKSPACE/evidence/asparameters-header-r4"
+          cat "$GITHUB_WORKSPACE/evidence/asparameters-header-r4/HEADER_R4_VALIDATION_EVIDENCE.txt"
+          grep -F 'EVIDENCE_STATUS=PASS' \
+            "$GITHUB_WORKSPACE/evidence/asparameters-header-r4/HEADER_R4_VALIDATION_EVIDENCE.txt"
+          grep -F 'R4_MULTI_INSTANCE_GATE=PASS' \
+            "$GITHUB_WORKSPACE/evidence/asparameters-header-r4/HEADER_R4_VALIDATION_EVIDENCE.txt"
+
+      - name: Upload header-source evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: asparameters-header-r4-${{ github.run_id }}
+          path: evidence/asparameters-header-r4
+          if-no-files-found: warn
+          retention-days: 30
