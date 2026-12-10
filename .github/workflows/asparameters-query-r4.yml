@@ -1,0 +1,49 @@
+name: RDG AsParameters query-source multi-instance reach
+
+on:
+  push:
+    branches:
+      - research/asparameters-query-r4-20261210
+    paths:
+      - ".ceiling-research/asparameters-query-r4/**"
+      - ".github/workflows/asparameters-query-r4.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  query-source-r4-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout research harness
+        uses: actions/checkout@v4
+
+      - name: Install exact .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.101
+
+      - name: Run generated/runtime multi-instance gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x .ceiling-research/asparameters-query-r4/run-query-r4-gate.sh
+          .ceiling-research/asparameters-query-r4/run-query-r4-gate.sh \
+            "$GITHUB_WORKSPACE/evidence/asparameters-query-r4"
+          cat "$GITHUB_WORKSPACE/evidence/asparameters-query-r4/QUERY_R4_VALIDATION_EVIDENCE.txt"
+          grep -F 'EVIDENCE_STATUS=PASS' \
+            "$GITHUB_WORKSPACE/evidence/asparameters-query-r4/QUERY_R4_VALIDATION_EVIDENCE.txt"
+          grep -F 'R4_MULTI_INSTANCE_GATE=PASS' \
+            "$GITHUB_WORKSPACE/evidence/asparameters-query-r4/QUERY_R4_VALIDATION_EVIDENCE.txt"
+
+      - name: Upload query-source evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: asparameters-query-r4-${{ github.run_id }}
+          path: evidence/asparameters-query-r4
+          if-no-files-found: warn
+          retention-days: 30
