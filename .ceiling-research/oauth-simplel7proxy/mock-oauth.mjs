@@ -1,5 +1,5 @@
 import http from 'node:http';
-import { URL, URLSearchParams } from 'node:url';
+import { URL } from 'node:url';
 
 const host = '127.0.0.1';
 const port = 7001;
@@ -45,7 +45,7 @@ h1{font-size:24px;margin:0 0 12px}.account{border:1px solid #d8dee4;border-radiu
 <body><header>GitHub OAuth</header><main>
 <h1>Authorize CompanionApp</h1>
 <p>Continue with the selected GitHub account.</p>
-<div class="account"><strong>outsider-researcher</strong><span>Ordinary account — no allowlisted user, organization, or team membership</span></div>
+<div class="account"><strong>outsider-researcher</strong><span>Personal account</span></div>
 <form method="get" action="${approve.pathname}">
 <input type="hidden" name="redirect_uri" value="${escapeHtml(redirectUri)}">
 <input type="hidden" name="state" value="${escapeHtml(state)}">
