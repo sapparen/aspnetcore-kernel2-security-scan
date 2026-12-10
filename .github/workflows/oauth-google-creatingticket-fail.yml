@@ -1,0 +1,169 @@
+name: OAuth Google CreatingTicket fail validation
+
+on:
+  push:
+    branches:
+      - research/oauth-google-creatingticket-fail-20261210
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.101
+
+      - name: Prepare isolated native Google fixture
+        run: |
+          set -euo pipefail
+          rm -rf /tmp/oauth-google-fail /tmp/oauth-google-evidence
+          mkdir -p /tmp/oauth-google-fail /tmp/oauth-google-evidence
+          cp .evidence/oauth-google-creatingticket-fail/OAuthGoogleCreatingTicketFail.csproj /tmp/oauth-google-fail/
+          cp .evidence/oauth-google-creatingticket-fail/Program.cs /tmp/oauth-google-fail/
+          cp .evidence/oauth-google-creatingticket-fail/global.json /tmp/oauth-google-fail/
+
+      - name: Build exact target fixture
+        working-directory: /tmp/oauth-google-fail
+        run: |
+          set -euo pipefail
+          dotnet --info | tee /tmp/oauth-google-evidence/dotnet-info.txt
+          dotnet restore OAuthGoogleCreatingTicketFail.csproj
+          dotnet build OAuthGoogleCreatingTicketFail.csproj -c Release --no-restore
+
+      - name: Run allow, Fail, and throw controls against GoogleHandler
+        working-directory: /tmp/oauth-google-fail
+        run: |
+          set -euo pipefail
+          BASE=http://127.0.0.1:5200
+          EVIDENCE=/tmp/oauth-google-evidence
+
+          cleanup() {
+            if [[ -f "$EVIDENCE/server.pid" ]]; then
+              kill "$(cat "$EVIDENCE/server.pid")" 2>/dev/null || true
+              wait "$(cat "$EVIDENCE/server.pid")" 2>/dev/null || true
+              rm -f "$EVIDENCE/server.pid"
+            fi
+          }
+          trap cleanup EXIT
+
+          start_server() {
+            local user=$1
+            local mode=$2
+            local log=$3
+            cleanup
+            OAUTH_TEST_USER="$user" OAUTH_POLICY_MODE="$mode" ASPNETCORE_URLS="$BASE" \
+              dotnet exec --fx-version 11.0.1 \
+              bin/Release/net11.0/OAuthGoogleCreatingTicketFail.dll \
+              > "$EVIDENCE/$log" 2>&1 &
+            echo $! > "$EVIDENCE/server.pid"
+            for i in $(seq 1 60); do
+              if curl -fsS "$BASE/health" >/dev/null; then
+                return 0
+              fi
+              sleep 1
+            done
+            cat "$EVIDENCE/$log"
+            return 1
+          }
+
+          stop_server() {
+            cleanup
+            sleep 1
+          }
+
+          start_server external fail reject-server.log
+          reject_status=$(curl -sS -L --max-redirs 10 \
+            -c "$EVIDENCE/reject.jar" -b "$EVIDENCE/reject.jar" \
+            -o "$EVIDENCE/reject-login.json" -w '%{http_code}' \
+            "$BASE/login?returnUrl=%2Fprotected")
+          echo "reject_login_status=$reject_status" | tee "$EVIDENCE/reject-status.txt"
+          test "$reject_status" = "200"
+          grep -F 'external.user@example.net' "$EVIDENCE/reject-login.json"
+          grep -F '"authenticated":true' "$EVIDENCE/reject-login.json"
+          grep -F 'GoogleOverride.Session' "$EVIDENCE/reject.jar"
+          reject_protected_status=$(curl -sS \
+            -b "$EVIDENCE/reject.jar" \
+            -o "$EVIDENCE/reject-protected.json" -w '%{http_code}' \
+            "$BASE/protected")
+          echo "reject_protected_status=$reject_protected_status" \
+            | tee -a "$EVIDENCE/reject-status.txt"
+          test "$reject_protected_status" = "200"
+          grep -F 'action=REJECT mode=FAIL' "$EVIDENCE/reject-server.log"
+          stop_server
+
+          start_server employee fail allow-server.log
+          allow_status=$(curl -sS -L --max-redirs 10 \
+            -c "$EVIDENCE/allow.jar" -b "$EVIDENCE/allow.jar" \
+            -o "$EVIDENCE/allow-login.json" -w '%{http_code}' \
+            "$BASE/login?returnUrl=%2Fprotected")
+          echo "allow_login_status=$allow_status" | tee "$EVIDENCE/allow-status.txt"
+          test "$allow_status" = "200"
+          grep -F 'employee@corp.invalid' "$EVIDENCE/allow-login.json"
+          grep -F '"authenticated":true' "$EVIDENCE/allow-login.json"
+          grep -F 'GoogleOverride.Session' "$EVIDENCE/allow.jar"
+          grep -F 'action=ALLOW' "$EVIDENCE/allow-server.log"
+          stop_server
+
+          start_server external throw throw-server.log
+          set +e
+          throw_status=$(curl -sS -L --max-redirs 10 \
+            -c "$EVIDENCE/throw.jar" -b "$EVIDENCE/throw.jar" \
+            -o "$EVIDENCE/throw-login.txt" -w '%{http_code}' \
+            "$BASE/login?returnUrl=%2Fprotected")
+          throw_rc=$?
+          set -e
+          echo "throw_login_status=$throw_status curl_rc=$throw_rc" \
+            | tee "$EVIDENCE/throw-status.txt"
+          test "$throw_status" = "500"
+          if grep -F 'GoogleOverride.Session' "$EVIDENCE/throw.jar"; then
+            echo 'unexpected session cookie in throw control' >&2
+            exit 1
+          fi
+          throw_protected_status=$(curl -sS \
+            -b "$EVIDENCE/throw.jar" \
+            -o "$EVIDENCE/throw-protected.txt" -w '%{http_code}' \
+            "$BASE/protected")
+          echo "throw_protected_status=$throw_protected_status" \
+            | tee -a "$EVIDENCE/throw-status.txt"
+          test "$throw_protected_status" = "302"
+          grep -F 'action=REJECT mode=THROW' "$EVIDENCE/throw-server.log"
+          stop_server
+
+      - name: Preserve evidence and claim boundary
+        if: always()
+        run: |
+          set +e
+          if [[ -f /tmp/oauth-google-evidence/server.pid ]]; then
+            kill "$(cat /tmp/oauth-google-evidence/server.pid)" 2>/dev/null || true
+            wait "$(cat /tmp/oauth-google-evidence/server.pid)" 2>/dev/null || true
+          fi
+          cp .evidence/oauth-google-creatingticket-fail/Program.cs /tmp/oauth-google-evidence/Program.cs
+          cp .evidence/oauth-google-creatingticket-fail/OAuthGoogleCreatingTicketFail.csproj /tmp/oauth-google-evidence/
+          cp .evidence/oauth-google-creatingticket-fail/global.json /tmp/oauth-google-evidence/
+          {
+            echo 'CLAIM=The first-party GoogleHandler issues a cookie-backed authenticated session after OnCreatingTicket calls context.Fail for the identity.'
+            echo 'POSITIVE=An approved corporate identity receives the same supported GoogleHandler session.'
+            echo 'NEGATIVE=Throwing from the same callback yields HTTP 500, no session cookie, and a protected-route redirect.'
+            echo 'SCOPE=Loopback-only provider, synthetic identities, Microsoft.AspNetCore.Authentication.Google 11.0.1.'
+            echo 'METRICS=No CVSS or Reach uplift from provider breadth alone.'
+            echo 'SOURCE_ONLY=Facebook, MicrosoftAccount, and Twitter remain source-confirmed but not runtime-confirmed in this WP.'
+          } > /tmp/oauth-google-evidence/claim-boundary.txt
+          sha256sum /tmp/oauth-google-evidence/* 2>/dev/null | sort \
+            > /tmp/oauth-google-evidence/SHA256SUMS || true
+          cat /tmp/oauth-google-evidence/reject-status.txt 2>/dev/null || true
+          cat /tmp/oauth-google-evidence/allow-status.txt 2>/dev/null || true
+          cat /tmp/oauth-google-evidence/throw-status.txt 2>/dev/null || true
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: oauth-google-creatingticket-fail-evidence
+          path: /tmp/oauth-google-evidence
+          if-no-files-found: error
+          retention-days: 7
