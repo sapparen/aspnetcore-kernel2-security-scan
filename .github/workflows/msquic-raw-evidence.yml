@@ -19,7 +19,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            build-essential cmake ninja-build pkg-config perl \
+            build-essential cmake ninja-build pkg-config perl util-linux \
             xvfb xterm imagemagick fonts-dejavu-core
 
       - name: Fetch exact MsQuic revision and pinned TLS dependencies
@@ -28,11 +28,14 @@ jobs:
           git -C /tmp/msquic-server checkout 52cd4a7521c767edb4f94407e45c4f8db59e017d
           git -C /tmp/msquic-server submodule update --init --recursive
           cp -a /tmp/msquic-server /tmp/msquic-client
-          git -C /tmp/msquic-client apply "$GITHUB_WORKSPACE/.evidence/msquic-raw-capture/client.patch"
-          git -C /tmp/msquic-server status --short
-          git -C /tmp/msquic-client status --short
+          git -C /tmp/msquic-client apply \
+            "$GITHUB_WORKSPACE/.evidence/msquic-raw-capture/client.patch"
+          git -C /tmp/msquic-server status --short \
+            > "$GITHUB_WORKSPACE/server-git-status.txt"
+          git -C /tmp/msquic-client status --short \
+            > "$GITHUB_WORKSPACE/client-git-status.txt"
 
-      - name: Build server and client
+      - name: Build clean server and attacker client
         run: |
           common_flags=(
             -G Ninja
@@ -43,109 +46,36 @@ jobs:
             -DQUIC_TLS_LIB=openssl
             -DQUIC_USE_EXTERNAL_OPENSSL=OFF
           )
-          cmake -S /tmp/msquic-server -B /tmp/msquic-server/build-release "${common_flags[@]}"
-          cmake --build /tmp/msquic-server/build-release --target quicsample -j2
-          cmake -S /tmp/msquic-client -B /tmp/msquic-client/build-release "${common_flags[@]}"
-          cmake --build /tmp/msquic-client/build-release --target quicsample -j2
+          cmake -S /tmp/msquic-server -B /tmp/msquic-server/build-release \
+            "${common_flags[@]}"
+          cmake --build /tmp/msquic-server/build-release \
+            --target quicsample -j2
+          cmake -S /tmp/msquic-client -B /tmp/msquic-client/build-release \
+            "${common_flags[@]}"
+          cmake --build /tmp/msquic-client/build-release \
+            --target quicsample -j2
 
-      - name: Run bounded memory-exhaustion replay and capture raw terminal
+      - name: Run matched control and bounded vulnerable replay
         shell: bash
         run: |
-          set -euo pipefail
-          evidence="$GITHUB_WORKSPACE/.evidence/msquic-raw-capture/evidence"
-          mkdir -p "$evidence"
-          server_bin=/tmp/msquic-server/build-release/bin/Release/quicsample
-          client_bin=/tmp/msquic-client/build-release/bin/Release/quicsample
-
-          openssl req -x509 -newkey rsa:2048 -nodes \
-            -keyout "$evidence/server.key" -out "$evidence/server.crt" -days 1 \
-            -subj '/CN=localhost' \
-            -addext 'subjectAltName=DNS:localhost,IP:127.0.0.1' \
-            >"$evidence/openssl.log" 2>&1
-
-          fifo="$evidence/server.stdin"
-          rm -f "$fifo"
-          mkfifo "$fifo"
-          exec 3<>"$fifo"
-
-          "$server_bin" -server \
-            -cert_file:"$evidence/server.crt" -key_file:"$evidence/server.key" \
-            <&3 >"$evidence/server.log" 2>&1 &
-          server_pid=$!
-          echo "$server_pid" > "$evidence/server.pid"
-          sleep 2
-          kill -0 "$server_pid"
-
-          cgroup=/sys/fs/cgroup/msquic-evidence-$GITHUB_RUN_ID
-          sudo mkdir "$cgroup"
-          echo $((64 * 1024 * 1024)) | sudo tee "$cgroup/memory.max"
-          if [[ -f "$cgroup/memory.swap.max" ]]; then
-            echo 0 | sudo tee "$cgroup/memory.swap.max"
-          fi
-          echo "$server_pid" | sudo tee "$cgroup/cgroup.procs"
-
-          (
-            printf 'elapsed_s\tmemory_current\tprocess_state\n' > "$evidence/memory.tsv"
-            start=$(date +%s)
-            while true; do
-              now=$(date +%s)
-              current=$(cat "$cgroup/memory.current" 2>/dev/null || echo 0)
-              state=$(awk '{print $3}' "/proc/$server_pid/stat" 2>/dev/null || echo X)
-              printf '%s\t%s\t%s\n' "$((now-start))" "$current" "$state" \
-                >> "$evidence/memory.tsv"
-              if [[ "$state" == X || "$state" == Z ]]; then
-                break
-              fi
-              sleep 1
-            done
-            cat "$cgroup/memory.events" > "$evidence/memory.events" || true
-          ) &
-          monitor_pid=$!
-
-          export DISPLAY=:99
-          Xvfb :99 -screen 0 1440x900x24 >"$evidence/xvfb.log" 2>&1 &
-          xvfb_pid=$!
-          sleep 2
-
-          xterm -display :99 -geometry 170x45+0+0 -fa 'DejaVu Sans Mono' -fs 13 \
-            -bg black -fg white -title 'bash' \
-            -e bash "$GITHUB_WORKSPACE/.evidence/msquic-raw-capture/attacker-terminal.sh" \
-              "$server_bin" "$client_bin" "$evidence" &
-          terminal_pid=$!
-
-          for stage in 1 2 3; do
-            for i in $(seq 1 120); do
-              [[ -f "$evidence/stage-$stage" ]] && break
-              sleep 1
-            done
-            [[ -f "$evidence/stage-$stage" ]]
-            case "$stage" in
-              1) name=start ;;
-              2) name=exploit ;;
-              3) name=result ;;
-            esac
-            import -display :99 -window root "$evidence/0${stage}-${name}.png"
-          done
-
-          wait "$terminal_pid" || true
-          wait "$monitor_pid" || true
-          printf '\n' >&3 || true
-          wait "$server_pid" || true
-          kill "$xvfb_pid" 2>/dev/null || true
-          cat "$cgroup/memory.events" > "$evidence/memory.events" || true
-          sudo rmdir "$cgroup" || true
-          rm -f "$fifo"
-
-          test "$(cat "$evidence/final-probe-exit.txt")" -ne 0
-          grep -Eq '^oom_kill [1-9][0-9]*$' "$evidence/memory.events"
-
-          cp "$GITHUB_WORKSPACE/.evidence/msquic-raw-capture/client.patch" \
-            "$evidence/attacker.patch"
-          cp "$GITHUB_WORKSPACE/.evidence/msquic-raw-capture/attacker-terminal.sh" \
-            "$evidence/attacker-terminal.sh"
-          sha256sum "$evidence"/* | sort > "$evidence/SHA256SUMS"
-          cat "$evidence/memory.events"
-          tail -n 20 "$evidence/memory.tsv"
+          chmod +x .evidence/msquic-raw-capture/run-evidence.sh
+          chmod +x .evidence/msquic-raw-capture/attacker-terminal.sh
+          CLIENT_COUNT=32 \
+          HEADROOM_KB=98304 \
+          CONTROL_SECONDS=24 \
+          ATTACK_CLIENT_TIMEOUT=240 \
+          PROBE_ATTEMPTS=60 \
+            .evidence/msquic-raw-capture/run-evidence.sh \
+              /tmp/msquic-server/build-release/bin/Release/quicsample \
+              /tmp/msquic-client/build-release/bin/Release/quicsample \
+              "$GITHUB_WORKSPACE/.evidence/msquic-raw-capture" \
+              "$GITHUB_WORKSPACE/.evidence/msquic-raw-capture/evidence"
+          cp server-git-status.txt \
+            .evidence/msquic-raw-capture/evidence/server-git-status.txt
+          cp client-git-status.txt \
+            .evidence/msquic-raw-capture/evidence/client-git-status.txt
+          sha256sum .evidence/msquic-raw-capture/evidence/* | sort \
+            > .evidence/msquic-raw-capture/evidence/SHA256SUMS
 
       - uses: actions/upload-artifact@v4
         if: always()
