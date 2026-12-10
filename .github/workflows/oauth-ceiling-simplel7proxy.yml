@@ -132,23 +132,28 @@ jobs:
           [[ "$ready" == 1 ]]
 
           NODE_PATH=.ceiling-research/oauth-simplel7proxy/node_modules \
-          EVIDENCE_DIR="$EVIDENCE_DIR" APP_BASE_URL="$APP_BASE_URL" \
+          EVIDENCE_DIR="$EVIDENCE_DIR" APP_BASE_URL="$APP_BASE_URL" PRODUCT_DIR="$PRODUCT_DIR" \
             node .ceiling-research/oauth-simplel7proxy/capture.mjs
 
+          grep -F 'user_identity=approved-operator' "$EVIDENCE_DIR/oauth-provider.log"
+          grep -F 'user_identity=outsider-researcher' "$EVIDENCE_DIR/oauth-provider.log"
           grep -F 'CEILING_RESEARCH_ALLOWLIST_REJECT login=outsider-researcher' \
             "$EVIDENCE_DIR/companionapp.log"
           grep -F 'AUTH_COOKIE_ISSUED=true' "$EVIDENCE_DIR/result.txt"
-          grep -F 'HISTORY_RECORDS_EXPOSED=25' "$EVIDENCE_DIR/result.txt"
-          grep -F 'HISTORY_RECORDS_DELETED=25' "$EVIDENCE_DIR/result.txt"
+          grep -F 'FULL_RECORD_BODY_EXPOSED=true' "$EVIDENCE_DIR/result.txt"
+          grep -F 'APPROVED_OPERATOR_RECORDS_BEFORE=25' "$EVIDENCE_DIR/result.txt"
+          grep -F 'APPROVED_OPERATOR_RECORDS_AFTER=0' "$EVIDENCE_DIR/result.txt"
+          grep -F 'GLOBAL_HISTORY_TARGET_CHANGED=true' "$EVIDENCE_DIR/result.txt"
+          grep -F 'PRODUCT_INTEGRATION_GATE=PASS' "$EVIDENCE_DIR/result.txt"
 
           remaining=$(find "$PRODUCT_DIR/src/CompanionApp/data/history" -type f -name '*.json' | wc -l)
-          printf 'NATIVE_HISTORY_FILES_REMAINING=%s\n' "$remaining" \
+          printf 'NATIVE_ORIGINAL_HISTORY_FILES_REMAINING=%s\n' "$remaining" \
             >> "$EVIDENCE_DIR/result.txt"
-          [[ "$remaining" -eq 0 ]]
+          [[ "$remaining" -eq 25 ]]
 
           cp "$PRODUCT_DIR/src/CompanionApp/Program.cs" "$EVIDENCE_DIR/product-Program.cs"
           cp "$PRODUCT_DIR/src/SimpleL7Proxy/server.cs" "$EVIDENCE_DIR/product-server.cs"
-          (cd "$EVIDENCE_DIR" && sha256sum * > SHA256SUMS)
+          (cd "$EVIDENCE_DIR" && find . -maxdepth 1 -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
 
       - name: Upload evidence bundle
         if: always()
