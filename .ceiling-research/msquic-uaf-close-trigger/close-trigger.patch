@@ -1,0 +1,25 @@
+diff --git a/src/test/lib/ApiTest.cpp b/src/test/lib/ApiTest.cpp
+--- a/src/test/lib/ApiTest.cpp
++++ b/src/test/lib/ApiTest.cpp
+@@ -1465,12 +1465,23 @@ QuicTestAutoAcceptLastConnectionAfterPeerShutdown() {
+     TEST_EQUAL(AcceptedConnection, Listener.LastConnection);
+     QUIC_STATISTICS_V2 Client1Statistics{};
+     TEST_QUIC_SUCCEEDED(Client1.GetStatistics(&Client1Statistics));
++    const bool TriggerClose = getenv("MSQUIC_RESEARCH_TRIGGER_CLOSE") != nullptr;
+     if (ScreenshotDelayMs != 0) {
+-        printf("[IMPACT] Legitimate client is active, but LastConnection is freed pointer %p. Calling GetStatistics now.\n", (void*)Listener.LastConnection);
++        if (TriggerClose) {
++            printf("[IMPACT-CLOSE] Legitimate client is active, but LastConnection is freed pointer %p. Calling Close now.\n", (void*)Listener.LastConnection);
++        } else {
++            printf("[IMPACT] Legitimate client is active, but LastConnection is freed pointer %p. Calling GetStatistics now.\n", (void*)Listener.LastConnection);
++        }
+         fflush(stdout);
+         CxPlatSleep(ScreenshotDelayMs);
+     }
++    if (TriggerClose) {
++        Listener.LastConnection->Close();
++        return;
++    }
+     QUIC_STATISTICS_V2 Statistics{};
+     (void)Listener.LastConnection->GetStatistics(&Statistics);
+ }
