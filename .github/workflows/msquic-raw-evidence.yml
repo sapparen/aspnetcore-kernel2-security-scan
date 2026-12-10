@@ -58,6 +58,10 @@ jobs:
       - name: Run matched control and bounded vulnerable replay
         shell: bash
         run: |
+          evidence="$GITHUB_WORKSPACE/.evidence/msquic-raw-capture/evidence"
+          mkdir -p "$evidence"
+          cp server-git-status.txt "$evidence/server-git-status.txt"
+          cp client-git-status.txt "$evidence/client-git-status.txt"
           chmod +x .evidence/msquic-raw-capture/run-evidence.sh
           chmod +x .evidence/msquic-raw-capture/attacker-terminal.sh
           CLIENT_COUNT=32 \
@@ -69,13 +73,7 @@ jobs:
               /tmp/msquic-server/build-release/bin/Release/quicsample \
               /tmp/msquic-client/build-release/bin/Release/quicsample \
               "$GITHUB_WORKSPACE/.evidence/msquic-raw-capture" \
-              "$GITHUB_WORKSPACE/.evidence/msquic-raw-capture/evidence"
-          cp server-git-status.txt \
-            .evidence/msquic-raw-capture/evidence/server-git-status.txt
-          cp client-git-status.txt \
-            .evidence/msquic-raw-capture/evidence/client-git-status.txt
-          sha256sum .evidence/msquic-raw-capture/evidence/* | sort \
-            > .evidence/msquic-raw-capture/evidence/SHA256SUMS
+              "$evidence"
 
       - uses: actions/upload-artifact@v4
         if: always()
