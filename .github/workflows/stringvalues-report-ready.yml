@@ -9,9 +9,8 @@ jobs:
   replay:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
-    defaults:
-      run:
-        working-directory: .report-ready/stringvalues
+    env:
+      WORK_DIR: ${{ runner.temp }}/stringvalues-report-ready
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-dotnet@v5
@@ -23,25 +22,27 @@ jobs:
       - name: Build generated and runtime variants
         run: |
           set -euo pipefail
+          rm -rf "$WORK_DIR"
+          mkdir -p "$WORK_DIR/generated" "$WORK_DIR/runtime" "$WORK_DIR/evidence"
+          cp .report-ready/stringvalues/Program.cs .report-ready/stringvalues/RdgStringValuesPost.csproj "$WORK_DIR/generated/"
+          cp .report-ready/stringvalues/Program.cs .report-ready/stringvalues/RdgStringValuesPost.csproj "$WORK_DIR/runtime/"
+          cp .report-ready/stringvalues/capture.mjs "$WORK_DIR/"
+          cd "$WORK_DIR"
           dotnet --info > dotnet-info.txt
-          dotnet restore RdgStringValuesPost.csproj
-          dotnet build RdgStringValuesPost.csproj -c Release --no-restore \
-            -p:BaseIntermediateOutputPath=obj/generated/ -p:BaseOutputPath=bin/generated/
-          dotnet build RdgStringValuesPost.csproj -c Release --no-restore \
-            -p:UseRuntimeFactory=true \
-            -p:BaseIntermediateOutputPath=obj/runtime/ -p:BaseOutputPath=bin/runtime/
+          (cd generated && dotnet restore RdgStringValuesPost.csproj && dotnet build RdgStringValuesPost.csproj -c Release --no-restore)
+          (cd runtime && dotnet restore RdgStringValuesPost.csproj -p:UseRuntimeFactory=true && dotnet build RdgStringValuesPost.csproj -c Release --no-restore -p:UseRuntimeFactory=true)
           npm init -y >/dev/null
           npm install --no-audit --no-fund playwright >/dev/null
           npx playwright install --with-deps chromium
       - name: Generated replay and raw screenshots
         run: |
           set -euo pipefail
-          rm -rf evidence && mkdir evidence
-          dotnet exec --fx-version 11.0.1 bin/generated/Release/net11.0/RdgStringValuesPost.dll > evidence/generated-server.log 2>&1 &
+          cd "$WORK_DIR"
+          dotnet exec --fx-version 11.0.1 generated/bin/Release/net11.0/RdgStringValuesPost.dll > evidence/generated-server.log 2>&1 &
           pid=$!
           trap 'kill $pid 2>/dev/null || true' EXIT
           for i in $(seq 1 60); do curl -fsS http://127.0.0.1:5100/health >/dev/null && break; sleep 1; done
-          OUTPUT_DIR="$PWD/evidence" node capture.mjs
+          OUTPUT_DIR="$WORK_DIR/evidence" node capture.mjs
           curl -sS -o /dev/null -w '%{http_code}\n' http://127.0.0.1:5100/directory > evidence/preauth-directory-status.txt
           curl -fsS http://127.0.0.1:5100/state > evidence/generated-state.json
           kill $pid; wait $pid || true; trap - EXIT
@@ -50,7 +51,8 @@ jobs:
       - name: Matched runtime-factory control
         run: |
           set -euo pipefail
-          dotnet exec --fx-version 11.0.1 bin/runtime/Release/net11.0/RdgStringValuesPost.dll > evidence/runtime-server.log 2>&1 &
+          cd "$WORK_DIR"
+          dotnet exec --fx-version 11.0.1 runtime/bin/Release/net11.0/RdgStringValuesPost.dll > evidence/runtime-server.log 2>&1 &
           pid=$!
           trap 'kill $pid 2>/dev/null || true' EXIT
           for i in $(seq 1 60); do curl -fsS http://127.0.0.1:5100/health >/dev/null && break; sleep 1; done
@@ -68,7 +70,8 @@ jobs:
       - name: Build evidence bundle
         run: |
           set -euo pipefail
-          cp Program.cs RdgStringValuesPost.csproj capture.mjs evidence/
+          cd "$WORK_DIR"
+          cp generated/Program.cs generated/RdgStringValuesPost.csproj capture.mjs evidence/
           cp dotnet-info.txt evidence/
           {
             echo 'EVIDENCE_STATUS=FINAL_REPLAY_PASS'
@@ -92,6 +95,6 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: stringvalues-report-ready-evidence
-          path: .report-ready/stringvalues/evidence
+          path: ${{ runner.temp }}/stringvalues-report-ready/evidence
           if-no-files-found: error
           retention-days: 30
