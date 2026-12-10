@@ -1,0 +1,109 @@
+name: MsQuic ceiling — bounded availability gate
+
+on:
+  push:
+    branches:
+      - research/msquic-ceiling-availability-20261210
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  availability-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 55
+    env:
+      MSQUIC_COMMIT: 52cd4a7521c767edb4f94407e45c4f8db59e017d
+      SERVER_DIR: ${{ github.workspace }}/_msquic/server
+      ATTACKER_DIR: ${{ github.workspace }}/_msquic/attacker
+      EVIDENCE_DIR: ${{ github.workspace }}/evidence/msquic-availability
+
+    steps:
+      - name: Checkout research harness
+        uses: actions/checkout@v4
+
+      - name: Install native build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config \
+            libssl-dev libnuma-dev liblttng-ust-dev \
+            openssl ca-certificates
+          mkdir -p "$EVIDENCE_DIR" "$(dirname "$SERVER_DIR")"
+          {
+            uname -a
+            cmake --version
+            gcc --version
+            openssl version -a
+            docker version
+            docker info
+          } > "$EVIDENCE_DIR/environment.txt" 2>&1
+
+      - name: Clone exact server and attacker revisions
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --recursive https://github.com/microsoft/msquic.git "$SERVER_DIR"
+          git -C "$SERVER_DIR" checkout --detach "$MSQUIC_COMMIT"
+          git -C "$SERVER_DIR" submodule update --init --recursive
+
+          git clone --recursive https://github.com/microsoft/msquic.git "$ATTACKER_DIR"
+          git -C "$ATTACKER_DIR" checkout --detach "$MSQUIC_COMMIT"
+          git -C "$ATTACKER_DIR" submodule update --init --recursive
+          git -C "$ATTACKER_DIR" apply "$GITHUB_WORKSPACE/.ceiling-research/msquic-availability/attacker.patch"
+
+          git -C "$SERVER_DIR" rev-parse HEAD > "$EVIDENCE_DIR/server-commit-before-build.txt"
+          git -C "$SERVER_DIR" status --short > "$EVIDENCE_DIR/server-status-before-build.txt"
+          git -C "$ATTACKER_DIR" diff > "$EVIDENCE_DIR/attacker-applied.diff"
+
+      - name: Build clean server and minimized attacker
+        shell: bash
+        run: |
+          set -euo pipefail
+          common=(
+            -DCMAKE_BUILD_TYPE=Release
+            -DQUIC_BUILD_TEST=OFF
+            -DQUIC_BUILD_TOOLS=ON
+            -DQUIC_BUILD_PERF=OFF
+            -DQUIC_BUILD_SHARED=ON
+            -DQUIC_TLS_LIB=openssl
+            -DQUIC_USE_EXTERNAL_OPENSSL=ON
+          )
+
+          cmake -S "$SERVER_DIR" -B "$SERVER_DIR/build-release" -G Ninja "${common[@]}" \
+            > "$EVIDENCE_DIR/server-configure.log" 2>&1
+          cmake --build "$SERVER_DIR/build-release" --target quicsample -j2 \
+            > "$EVIDENCE_DIR/server-build.log" 2>&1
+
+          cmake -S "$ATTACKER_DIR" -B "$ATTACKER_DIR/build-release" -G Ninja "${common[@]}" \
+            > "$EVIDENCE_DIR/attacker-configure.log" 2>&1
+          cmake --build "$ATTACKER_DIR/build-release" --target quicsample -j2 \
+            > "$EVIDENCE_DIR/attacker-build.log" 2>&1
+
+      - name: Run matched control and attack under cgroup memory bound
+        shell: bash
+        env:
+          CLIENT_COUNT: "20"
+          CONTROL_SECONDS: "45"
+          ATTACK_SECONDS: "120"
+        run: |
+          set -euo pipefail
+          chmod +x .ceiling-research/msquic-availability/run-availability-gate.sh
+          .ceiling-research/msquic-availability/run-availability-gate.sh \
+            "$SERVER_DIR" "$ATTACKER_DIR" "$EVIDENCE_DIR"
+          cat "$EVIDENCE_DIR/gate-result.txt"
+          grep -F 'CONTROL_SURVIVED=true' "$EVIDENCE_DIR/gate-result.txt"
+          grep -F 'SERVICE_LOSS_OBSERVED=true' "$EVIDENCE_DIR/gate-result.txt"
+          grep -F 'AVAILABILITY_GATE=PASS' "$EVIDENCE_DIR/gate-result.txt"
+
+      - name: Upload availability evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: msquic-ceiling-availability-${{ github.run_id }}
+          path: evidence/msquic-availability
+          if-no-files-found: warn
+          retention-days: 30
