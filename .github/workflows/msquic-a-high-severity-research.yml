@@ -1,0 +1,57 @@
+name: MsQuic A-High Severity Research
+
+on:
+  push:
+    branches:
+      - research/severity-uplift-20261210
+    paths:
+      - '.github/workflows/msquic-a-high-severity-research.yml'
+      - '.research/severity-uplift/msquic/**'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  bounded-availability-test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Check out research harness
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            ninja-build cmake build-essential perl nasm pkg-config \
+            libnuma-dev autoconf automake libtool
+          docker version
+
+      - name: Run bounded MsQuic memory-exhaustion experiment
+        env:
+          MEMORY_LIMIT: 80m
+          ATTACK_CLIENTS: 20
+          POSITIVE_MAX_SECONDS: 120
+          CONTROL_SECONDS: 60
+        run: |
+          chmod +x .research/severity-uplift/msquic/run-a-high-test.sh
+          .research/severity-uplift/msquic/run-a-high-test.sh
+
+      - name: Publish result summary
+        if: always()
+        run: |
+          if [[ -f .research-output/msquic-a-high/VERDICT.txt ]]; then
+            cat .research-output/msquic-a-high/VERDICT.txt >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo 'No final verdict was produced. Inspect workflow.log.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Upload complete evidence bundle
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: msquic-a-high-evidence
+          path: .research-output/msquic-a-high
+          if-no-files-found: warn
+          retention-days: 30
