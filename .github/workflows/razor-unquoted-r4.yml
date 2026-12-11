@@ -58,13 +58,31 @@ jobs:
           printf 'WORKFLOW_RUN_ID=%s\nWORKFLOW_COMMIT=%s\n' \
             "${GITHUB_RUN_ID}" "${GITHUB_SHA}" \
             >> .ceiling-research/razor-unquoted-r4/evidence/RESULT.txt
-          sha256sum .ceiling-research/razor-unquoted-r4/capture-r4.cjs \
-            .ceiling-research/razor-unquoted-r4/Program.cs \
-            .ceiling-research/razor-unquoted-r4/Pages/Notes.cshtml \
-            .ceiling-research/razor-unquoted-r4/Pages/Notes.cshtml.cs \
-            .ceiling-research/razor-unquoted-r4/razor-unquoted-r4.csproj \
-            .ceiling-research/razor-unquoted-r4/global.json \
-            > .ceiling-research/razor-unquoted-r4/evidence/SOURCE_SHA256SUMS
+
+          (
+            cd .ceiling-research/razor-unquoted-r4/evidence
+            find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' \
+              | sort \
+              | xargs sha256sum \
+              > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+
+          (
+            cd .ceiling-research/razor-unquoted-r4
+            sha256sum \
+              capture-r4.cjs \
+              Program.cs \
+              Models/NoteStore.cs \
+              Pages/Notes.cshtml \
+              Pages/Notes.cshtml.cs \
+              Pages/_ViewImports.cshtml \
+              razor-unquoted-r4.csproj \
+              global.json \
+              > evidence/SOURCE_SHA256SUMS
+            sha256sum -c evidence/SOURCE_SHA256SUMS
+          )
+
           cat .ceiling-research/razor-unquoted-r4/evidence/RESULT.txt
 
       - name: Upload evidence
