@@ -1,0 +1,115 @@
+name: CookieContainer R4 multi-instance validation
+
+on:
+  push:
+    branches:
+      - research/cookiecontainer-r4-multi-instance-20261211
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    name: Validate ${{ matrix.tfm }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    strategy:
+      fail-fast: false
+      matrix:
+        tfm: [net10.0, net11.0]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: |
+            10.0.404
+            11.0.101
+
+      - name: Build exact target
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet build research/cookiecontainer-r4-multi-instance/CookieContainerR4MultiInstance.csproj \
+            -c Release -f "${{ matrix.tfm }}" --nologo
+
+      - name: Run two isolated processes concurrently
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="artifacts/${{ matrix.tfm }}"
+          mkdir -p "$out"
+
+          set +e
+          dotnet run --no-build \
+            --project research/cookiecontainer-r4-multi-instance/CookieContainerR4MultiInstance.csproj \
+            -c Release -f "${{ matrix.tfm }}" -- alpha 47101 47102 \
+            >"$out/alpha.log" 2>&1 &
+          alpha_shell_pid=$!
+
+          dotnet run --no-build \
+            --project research/cookiecontainer-r4-multi-instance/CookieContainerR4MultiInstance.csproj \
+            -c Release -f "${{ matrix.tfm }}" -- beta 47201 47202 \
+            >"$out/beta.log" 2>&1 &
+          beta_shell_pid=$!
+
+          wait "$alpha_shell_pid"
+          alpha_status=$?
+          wait "$beta_shell_pid"
+          beta_status=$?
+          set -e
+
+          cat "$out/alpha.log"
+          cat "$out/beta.log"
+
+          {
+            echo "TFM=${{ matrix.tfm }}"
+            echo "ALPHA_EXIT_STATUS=$alpha_status"
+            echo "BETA_EXIT_STATUS=$beta_status"
+          } >"$out/aggregate.txt"
+
+          if [[ $alpha_status -ne 0 || $beta_status -ne 0 ]]; then
+            echo "One or both isolated process gates failed" >&2
+            exit 1
+          fi
+
+          grep -q '^INSTANCE=alpha$' "$out/alpha.log"
+          grep -q '^INSTANCE=beta$' "$out/beta.log"
+          grep -q '^PARENT_DOMAIN=alpha.example.test$' "$out/alpha.log"
+          grep -q '^PARENT_DOMAIN=beta.example.test$' "$out/beta.log"
+          grep -q '^CONTROL_ISOLATION_PASS=True$' "$out/alpha.log"
+          grep -q '^CONTROL_ISOLATION_PASS=True$' "$out/beta.log"
+          grep -q '^DUPLICATE_HEADERS_PRESENT=True$' "$out/alpha.log"
+          grep -q '^DUPLICATE_HEADERS_PRESENT=True$' "$out/beta.log"
+          grep -q '^R4_INSTANCE_PASS=True$' "$out/alpha.log"
+          grep -q '^R4_INSTANCE_PASS=True$' "$out/beta.log"
+
+          alpha_pid=$(sed -n 's/^PROCESS_ID=//p' "$out/alpha.log" | tail -1)
+          beta_pid=$(sed -n 's/^PROCESS_ID=//p' "$out/beta.log" | tail -1)
+          [[ -n "$alpha_pid" && -n "$beta_pid" && "$alpha_pid" != "$beta_pid" ]]
+
+          ! grep -q 'PRIVATE-BETA-' "$out/alpha.log"
+          ! grep -q 'PRIVATE-ALPHA-' "$out/beta.log"
+
+          {
+            echo "ALPHA_PROCESS_ID=$alpha_pid"
+            echo "BETA_PROCESS_ID=$beta_pid"
+            echo "DISTINCT_PROCESS_IDS=true"
+            echo "DISTINCT_PARENT_DOMAINS=true"
+            echo "CROSS_INSTANCE_CANARY_ABSENCE=true"
+            echo "R4_MULTI_INSTANCE_PASS=true"
+          } | tee -a "$out/aggregate.txt"
+
+          sha256sum \
+            research/cookiecontainer-r4-multi-instance/CookieContainerR4MultiInstance.csproj \
+            research/cookiecontainer-r4-multi-instance/Program.cs \
+            "$out/alpha.log" "$out/beta.log" "$out/aggregate.txt" \
+            >"$out/SHA256SUMS"
+
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cookiecontainer-r4-${{ matrix.tfm }}
+          path: artifacts/${{ matrix.tfm }}
+          if-no-files-found: error
