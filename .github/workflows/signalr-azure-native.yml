@@ -68,8 +68,10 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          dotnet build azure-signalr/src/Microsoft.Azure.SignalR.Emulator/Microsoft.Azure.SignalR.Emulator.csproj -c Release
-          dotnet build .ceiling-research/signalr-azure-native/server/SignalRAzureNative.csproj -c Release
+          cd /tmp
+          dotnet --info
+          dotnet build "$GITHUB_WORKSPACE/azure-signalr/src/Microsoft.Azure.SignalR.Emulator/Microsoft.Azure.SignalR.Emulator.csproj" -c Release
+          dotnet build "$GITHUB_WORKSPACE/.ceiling-research/signalr-azure-native/server/SignalRAzureNative.csproj" -c Release
       - name: Run native first-party discriminator
         shell: bash
         env:
