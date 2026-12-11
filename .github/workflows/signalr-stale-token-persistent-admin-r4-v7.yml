@@ -1,4 +1,4 @@
-name: SignalR stale-token persistent-admin R4 validation v7
+name: SignalR stale-token persistent-admin R4 validation v8
 
 on:
   push:
@@ -12,7 +12,7 @@ permissions:
 jobs:
   validate:
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -38,7 +38,7 @@ jobs:
           test -s dist/browser/signalr.js
           sha256sum dist/browser/signalr.js > "$GITHUB_WORKSPACE/signalr-bundle.sha256"
 
-      - name: Recreate unchanged harness
+      - name: Recreate harness and preserve retained browser context
         shell: bash
         run: |
           set -euo pipefail
@@ -46,7 +46,7 @@ jobs:
           npm --prefix work init -y >/dev/null
           npm --prefix work install --no-audit --no-fund playwright >/dev/null
           npx --prefix work playwright install --with-deps chromium
-          curl -fsSL 'https://raw.githubusercontent.com/sapparen/aspnetcore-kernel2-security-scan/main/.github/workflows/signalr-stale-token-persistent-admin-r4.yml' -o /tmp/v1.yml
+          curl -fsSL 'https://raw.githubusercontent.com/sapparen/aspnetcore-kernel2-security-scan/da19a84803fef4f2247a14a77d32752c6058b11b/.github/workflows/signalr-stale-token-persistent-admin-r4.yml' -o /tmp/v1.yml
           python3 - <<'PY'
           import pathlib,re,textwrap
           text=pathlib.Path('/tmp/v1.yml').read_text()
@@ -54,8 +54,16 @@ jobs:
               m=re.search(rf"          cat > {re.escape(name)} <<'EOF'\n(.*?)\n          EOF",text,re.S)
               if not m: raise SystemExit(f'missing {name}')
               return textwrap.dedent(m.group(1))+'\n'
-          pathlib.Path('work/server.cjs').write_text(extract('server.cjs').replace("path.join(__dirname,'node_modules/@microsoft/signalr/dist/browser/signalr.js')","process.env.SIGNALR_BUNDLE"))
-          pathlib.Path('work/capture.cjs').write_text(extract('capture.cjs'))
+          server=extract('server.cjs').replace("path.join(__dirname,'node_modules/@microsoft/signalr/dist/browser/signalr.js')","process.env.SIGNALR_BUNDLE")
+          capture=extract('capture.cjs')
+          old="if(shots){await p.goto(`${base}/partner`,{waitUntil:'networkidle'});await p.screenshot({path:path.join(out,'01-start.png'),fullPage:true});await p.goBack();}"
+          new="if(shots){await p.screenshot({path:path.join(out,'01-start.png'),fullPage:true});}"
+          if old not in capture:
+              raise SystemExit('expected context-destroying screenshot navigation not found')
+          capture=capture.replace(old,new,1)
+          pathlib.Path('work/server.cjs').write_text(server)
+          pathlib.Path('work/capture.cjs').write_text(capture)
+          pathlib.Path('evidence/harness-fix.txt').write_text('Removed only the /partner navigation used for the start screenshot. The retained HubConnection, account transition, controls, protected methods, two-instance test and assertions are unchanged.\n')
           PY
           cp signalr-bundle.sha256 evidence/
           git -C target rev-parse HEAD > evidence/source-commit.txt
@@ -65,6 +73,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          cleanup() {
+            test ! -f evidence/alpha.pid || kill "$(cat evidence/alpha.pid)" 2>/dev/null || true
+            test ! -f evidence/beta.pid || kill "$(cat evidence/beta.pid)" 2>/dev/null || true
+          }
+          trap cleanup EXIT
           BUNDLE="$GITHUB_WORKSPACE/target/src/SignalR/clients/ts/signalr/dist/browser/signalr.js"
           INSTANCE_ID=alpha PORT=5200 SIGNALR_BUNDLE="$BUNDLE" node work/server.cjs > evidence/alpha.log 2>&1 & echo $! > evidence/alpha.pid
           INSTANCE_ID=beta PORT=5300 SIGNALR_BUNDLE="$BUNDLE" node work/server.cjs > evidence/beta.log 2>&1 & echo $! > evidence/beta.pid
@@ -72,7 +85,7 @@ jobs:
           test "$(cat evidence/alpha.pid)" != "$(cat evidence/beta.pid)"
           curl -fsS http://127.0.0.1:5200/health > evidence/alpha-health.json
           curl -fsS http://127.0.0.1:5300/health > evidence/beta-health.json
-          (cd work && node capture.cjs)
+          (cd work && timeout 120s node capture.cjs)
           grep -F 'alpha:NEGOTIATE cookie=robert@test.com authorization=Bearer ALPHA_ALICE_SESSION_TOKEN_73e4c2 identity=alice@test.com' evidence/alpha.log >/dev/null
           grep -F 'beta:NEGOTIATE cookie=robert@test.com authorization=Bearer BETA_ALICE_SESSION_TOKEN_73e4c2 identity=alice@test.com' evidence/beta.log >/dev/null
           grep -F 'alpha:ADMIN_KEY_ISSUED identity=alice@test.com key=alpha-admin-' evidence/alpha.log >/dev/null
@@ -84,12 +97,12 @@ jobs:
           cp work/server.cjs work/capture.cjs work/package.json work/package-lock.json evidence/
           cat > evidence/runtime-upgrade.txt <<'EOF'
           PRIMARY IMPACT/REACH UPGRADE EVIDENCE — SIGNALR JAVASCRIPT STALE SERVER TOKEN
-          Target source: dotnet/aspnetcore commit eaa350d1b3433cb72cdc1c80529274914e73374e (v11.0.1).
+          Target source: dotnet/aspnetcore commit eaa350d1b3433cb72cdc1c80529274914e73374e (v11.0.1 release source).
 
           Alice receives a server-issued transport token. After stop(), account transition to Robert and a fresh Robert control, restarting the retained HubConnection sends the cached Alice bearer token. The Robert-controlled retained connection authenticates as Alice, reads the recovery master token and issues a persistent administrator key. A fresh key-only context disables protected recovery controls. Alpha and beta services are compromised independently; cross-instance keys return HTTP 403.
 
-          CVSS candidate: CVSS:3.1/AV:N/AC:L/PR:L/UI:R/S:U/C:H/I:H/A:N = 7.3 High.
-          Reach candidate: R4_MULTI_INSTANCE. R5 is not demonstrated.
+          Candidate only, pending Kernel realism review. CVSS:3.1/AV:N/AC:L/PR:L/UI:R/S:U/C:H/I:H/A:N = 7.3 High.
+          Candidate only, pending Kernel realism review: R4_MULTI_INSTANCE. R5 is not demonstrated.
           EOF
           sha256sum evidence/* | sort > evidence/SHA256SUMS
           cat evidence/runtime-upgrade.txt
@@ -99,7 +112,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: signalr-stale-token-persistent-admin-r4-v7-evidence
+          name: signalr-stale-token-persistent-admin-r4-v8-evidence
           path: evidence/
           if-no-files-found: error
           retention-days: 7
