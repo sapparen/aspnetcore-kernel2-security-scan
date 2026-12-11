@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk.Web">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <EnableRequestDelegateGenerator Condition="'$(UseRuntimeFactory)' != 'true'">true</EnableRequestDelegateGenerator>
+    <EnableRequestDelegateGenerator Condition="'$(UseRuntimeFactory)' == 'true'">false</EnableRequestDelegateGenerator>
+    <DefineConstants Condition="'$(UseRuntimeFactory)' != 'true'">$(DefineConstants);RDG_ENABLED</DefineConstants>
+    <DefineConstants Condition="'$(UseRuntimeFactory)' == 'true'">$(DefineConstants);RUNTIME_FACTORY</DefineConstants>
+    <DefaultItemExcludes>$(DefaultItemExcludes);obj/**;bin/**</DefaultItemExcludes>
+    <EmitCompilerGeneratedFiles>true</EmitCompilerGeneratedFiles>
+  </PropertyGroup>
+</Project>
