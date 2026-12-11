@@ -1,0 +1,118 @@
+name: SignalR Azure native stale-token discriminator
+
+on:
+  push:
+    branches:
+      - research/signalr-azure-native-20261211
+    paths:
+      - '.ceiling-research/signalr-azure-native/**'
+      - '.github/workflows/signalr-azure-native.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Checkout research harness
+        uses: actions/checkout@v4
+      - name: Checkout pinned ASP.NET Core source
+        uses: actions/checkout@v4
+        with:
+          repository: dotnet/aspnetcore
+          ref: eaa350d1b3433cb72cdc1c80529274914e73374e
+          path: target
+          fetch-depth: 1
+      - name: Checkout pinned Azure SignalR source
+        uses: actions/checkout@v4
+        with:
+          repository: Azure/azure-signalr
+          ref: 55923d7f9ed04d1fe494dd7c2a7cb5db38f4504c
+          path: azure-signalr
+          fetch-depth: 1
+      - name: Install .NET 8 and Node.js 22
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build exact SignalR browser bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd target/src/SignalR/clients/ts
+          npm ci --no-audit --no-fund
+          mkdir -p node_modules/@types/jasmine
+          printf '{"name":"@types/jasmine","version":"0.0.0-local","types":"index.d.ts"}\n' > node_modules/@types/jasmine/package.json
+          printf 'export {};\n' > node_modules/@types/jasmine/index.d.ts
+          cd signalr
+          npm run prebuild
+          grep -F "export const VERSION = '11.0.0-dev';" src/pkg-version.ts
+          npm run build:browser
+          test -s dist/browser/signalr.js
+      - name: Install Playwright Chromium
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/signalr-azure-native-node
+          cd /tmp/signalr-azure-native-node
+          printf '{"private":true}\n' > package.json
+          : > /tmp/signalr-azure-native-empty-npmrc
+          NPM_CONFIG_USERCONFIG=/tmp/signalr-azure-native-empty-npmrc npm install --registry=https://registry.npmjs.org/ --no-audit --no-fund playwright
+          ./node_modules/.bin/playwright install --with-deps chromium
+      - name: Build first-party Azure emulator and native negotiate server
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet build azure-signalr/src/Microsoft.Azure.SignalR.Emulator/Microsoft.Azure.SignalR.Emulator.csproj -c Release
+          dotnet build .ceiling-research/signalr-azure-native/server/SignalRAzureNative.csproj -c Release
+      - name: Run native first-party discriminator
+        shell: bash
+        env:
+          NODE_PATH: /tmp/signalr-azure-native-node/node_modules
+          SIGNALR_BUNDLE: ${{ github.workspace }}/target/src/SignalR/clients/ts/signalr/dist/browser/signalr.js
+          SIGNALR_EVIDENCE_DIR: ${{ github.workspace }}/.ceiling-research/signalr-azure-native/evidence
+          APP_URL: http://127.0.0.1:5055
+        run: |
+          set -euo pipefail
+          mkdir -p "$SIGNALR_EVIDENCE_DIR"
+          cleanup() {
+            kill "${APP_PID:-}" "${EMU_PID:-}" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          dotnet azure-signalr/src/Microsoft.Azure.SignalR.Emulator/bin/Release/net8.0/Microsoft.Azure.SignalR.Emulator.dll start -i 127.0.0.1 -p 8888 > "$SIGNALR_EVIDENCE_DIR/emulator.log" 2>&1 &
+          EMU_PID=$!
+          ASPNETCORE_URLS=http://127.0.0.1:5055 SIGNALR_BUNDLE="$SIGNALR_BUNDLE" dotnet .ceiling-research/signalr-azure-native/server/bin/Release/net8.0/SignalRAzureNative.dll > "$SIGNALR_EVIDENCE_DIR/server.log" 2>&1 &
+          APP_PID=$!
+          for i in $(seq 1 180); do
+            if curl -fsS http://127.0.0.1:5055/health >/dev/null 2>&1 && grep -q 'Azure SignalR Emulator was successfully started' "$SIGNALR_EVIDENCE_DIR/emulator.log"; then
+              break
+            fi
+            sleep 1
+          done
+          curl -fsS http://127.0.0.1:5055/health
+          grep -F 'Azure SignalR Emulator was successfully started' "$SIGNALR_EVIDENCE_DIR/emulator.log"
+          node .ceiling-research/signalr-azure-native/run.cjs
+          git -C target rev-parse HEAD > "$SIGNALR_EVIDENCE_DIR/aspnetcore-source-commit.txt"
+          git -C azure-signalr rev-parse HEAD > "$SIGNALR_EVIDENCE_DIR/azure-signalr-source-commit.txt"
+          dotnet --info > "$SIGNALR_EVIDENCE_DIR/dotnet-info.txt"
+          node --version > "$SIGNALR_EVIDENCE_DIR/node-version.txt"
+          sha256sum "$SIGNALR_BUNDLE" > "$SIGNALR_EVIDENCE_DIR/signalr-bundle.sha256"
+          printf 'WORKFLOW_RUN_ID=%s\nWORKFLOW_COMMIT=%s\n' "$GITHUB_RUN_ID" "$GITHUB_SHA" >> "$SIGNALR_EVIDENCE_DIR/RESULT.txt"
+          (cd .ceiling-research/signalr-azure-native && sha256sum run.cjs server/Program.cs server/SignalRAzureNative.csproj > evidence/SOURCE_SHA256SUMS && sha256sum -c evidence/SOURCE_SHA256SUMS)
+          (cd .ceiling-research/signalr-azure-native/evidence && find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' | sort | xargs sha256sum > SHA256SUMS && sha256sum -c SHA256SUMS)
+      - name: Upload hash-bound evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: signalr-azure-native-evidence
+          path: |
+            .ceiling-research/signalr-azure-native/evidence
+            .ceiling-research/signalr-azure-native/run.cjs
+            .ceiling-research/signalr-azure-native/server/Program.cs
+            .ceiling-research/signalr-azure-native/server/SignalRAzureNative.csproj
+          if-no-files-found: error
+          retention-days: 30
