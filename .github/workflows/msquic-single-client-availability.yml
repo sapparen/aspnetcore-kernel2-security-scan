@@ -1,0 +1,145 @@
+name: MsQuic ACK retention — matched single-client availability
+
+on:
+  push:
+    branches:
+      - research/msquic-ack-single-client-20261211
+    paths:
+      - ".ceiling-research/msquic-availability/run-single-client-availability-gate.sh"
+      - ".github/workflows/msquic-single-client-availability.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  single-client-availability-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      MSQUIC_COMMIT: 52cd4a7521c767edb4f94407e45c4f8db59e017d
+      OPENSSL_TAG: openssl-3.5.10
+      OPENSSL_ROOT_DIR: /opt/openssl-3.5.10
+      OPENSSL_CONF: /etc/ssl/openssl.cnf
+      PKG_CONFIG_PATH: /opt/openssl-3.5.10/lib/pkgconfig
+      LD_LIBRARY_PATH: /opt/openssl-3.5.10/lib
+      SERVER_DIR: ${{ github.workspace }}/_msquic/server
+      ATTACKER_DIR: ${{ github.workspace }}/_msquic/attacker
+      EVIDENCE_DIR: ${{ github.workspace }}/evidence/msquic-single-client
+
+    steps:
+      - name: Checkout isolated research branch
+        uses: actions/checkout@v4
+
+      - name: Install native build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config perl \
+            libnuma-dev openssl ca-certificates
+          mkdir -p "$EVIDENCE_DIR" "$(dirname "$SERVER_DIR")"
+          {
+            uname -a
+            cmake --version
+            gcc --version
+            docker version
+            docker info
+          } > "$EVIDENCE_DIR/environment-bootstrap.txt" 2>&1
+
+      - name: Build pinned OpenSSL 3.5 runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$OPENSSL_TAG" \
+            https://github.com/openssl/openssl.git "$GITHUB_WORKSPACE/_openssl"
+          cd "$GITHUB_WORKSPACE/_openssl"
+          ./Configure linux-x86_64 shared no-tests \
+            --prefix="$OPENSSL_ROOT_DIR" --libdir=lib \
+            > "$EVIDENCE_DIR/openssl-configure.log" 2>&1
+          make -j2 > "$EVIDENCE_DIR/openssl-build.log" 2>&1
+          sudo make install_sw > "$EVIDENCE_DIR/openssl-install.log" 2>&1
+          "$OPENSSL_ROOT_DIR/bin/openssl" version -a \
+            > "$EVIDENCE_DIR/openssl-version.txt"
+          git rev-parse HEAD > "$EVIDENCE_DIR/openssl-commit.txt"
+
+      - name: Materialize clean server and minimized attacker
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf "$SERVER_DIR" "$ATTACKER_DIR"
+          mkdir -p "$SERVER_DIR"
+          git -C "$SERVER_DIR" init
+          git -C "$SERVER_DIR" remote add origin https://github.com/microsoft/msquic.git
+          git -C "$SERVER_DIR" fetch --depth 1 origin "$MSQUIC_COMMIT"
+          git -C "$SERVER_DIR" checkout --detach FETCH_HEAD
+          cp -a "$SERVER_DIR" "$ATTACKER_DIR"
+          git -C "$ATTACKER_DIR" apply \
+            "$GITHUB_WORKSPACE/.ceiling-research/msquic-availability/attacker.patch"
+          git -C "$SERVER_DIR" rev-parse HEAD > "$EVIDENCE_DIR/server-commit-before-build.txt"
+          git -C "$SERVER_DIR" status --short > "$EVIDENCE_DIR/server-status-before-build.txt"
+          git -C "$ATTACKER_DIR" diff > "$EVIDENCE_DIR/attacker-applied.diff"
+          test ! -s "$EVIDENCE_DIR/server-status-before-build.txt"
+
+      - name: Build clean server and minimized attacker
+        shell: bash
+        run: |
+          set -euo pipefail
+          common=(
+            -DCMAKE_BUILD_TYPE=Release
+            -DQUIC_BUILD_TEST=OFF
+            -DQUIC_BUILD_TOOLS=ON
+            -DQUIC_BUILD_PERF=OFF
+            -DQUIC_ENABLE_LOGGING=OFF
+            -DQUIC_BUILD_SHARED=ON
+            -DQUIC_TLS_LIB=openssl
+            -DQUIC_USE_EXTERNAL_OPENSSL=ON
+            -DOPENSSL_ROOT_DIR="$OPENSSL_ROOT_DIR"
+          )
+          cmake -S "$SERVER_DIR" -B "$SERVER_DIR/build-release" -G Ninja "${common[@]}" \
+            > "$EVIDENCE_DIR/server-configure.log" 2>&1
+          cmake --build "$SERVER_DIR/build-release" --target quicsample -j2 \
+            > "$EVIDENCE_DIR/server-build.log" 2>&1
+          cmake -S "$ATTACKER_DIR" -B "$ATTACKER_DIR/build-release" -G Ninja "${common[@]}" \
+            > "$EVIDENCE_DIR/attacker-configure.log" 2>&1
+          cmake --build "$ATTACKER_DIR/build-release" --target quicsample -j2 \
+            > "$EVIDENCE_DIR/attacker-build.log" 2>&1
+          git -C "$SERVER_DIR" rev-parse HEAD > "$EVIDENCE_DIR/server-commit.txt"
+          git -C "$SERVER_DIR" status --short > "$EVIDENCE_DIR/server-status.txt"
+          test ! -s "$EVIDENCE_DIR/server-status.txt"
+
+      - name: Run matched single-client gate
+        shell: bash
+        env:
+          CONTROL_SECONDS: "300"
+          ATTACK_SECONDS: "600"
+          MEMORY_LIMIT_MB: "24"
+          KEEP_ALIVE_MS: "1"
+        run: |
+          set -euo pipefail
+          chmod +x \
+            .ceiling-research/msquic-availability/run-single-client-availability-gate.sh
+          .ceiling-research/msquic-availability/run-single-client-availability-gate.sh \
+            "$SERVER_DIR" "$ATTACKER_DIR" "$EVIDENCE_DIR"
+          cat "$EVIDENCE_DIR/single-client-gate-result.txt"
+          grep -Fq '] Connected' "$EVIDENCE_DIR/control/client.log"
+          grep -Fq '] Connected' "$EVIDENCE_DIR/attack/client.log"
+          grep -F 'CLIENTS=1' "$EVIDENCE_DIR/single-client-gate-result.txt"
+          grep -F 'CONTROL_NORMAL_ACKS=true' "$EVIDENCE_DIR/single-client-gate-result.txt"
+          grep -F 'CONTROL_PROBE_FAILURES=0' "$EVIDENCE_DIR/single-client-gate-result.txt"
+          grep -F 'CONTROL_SERVER_RUNNING=true' "$EVIDENCE_DIR/single-client-gate-result.txt"
+          grep -F 'CONTROL_SERVER_OOM_KILLED=false' "$EVIDENCE_DIR/single-client-gate-result.txt"
+          grep -F 'ATTACK_SERVER_OOM_KILLED=true' "$EVIDENCE_DIR/single-client-gate-result.txt"
+          grep -F 'ATTACK_SERVER_EXIT_CODE=137' "$EVIDENCE_DIR/single-client-gate-result.txt"
+          grep -F 'SERVICE_LOSS_OBSERVED=true' "$EVIDENCE_DIR/single-client-gate-result.txt"
+          grep -F 'SINGLE_CLIENT_AVAILABILITY_GATE=PASS' "$EVIDENCE_DIR/single-client-gate-result.txt"
+
+      - name: Upload single-client evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: msquic-single-client-${{ github.run_id }}
+          path: evidence/msquic-single-client
+          if-no-files-found: warn
+          retention-days: 30
