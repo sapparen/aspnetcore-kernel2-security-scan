@@ -40,9 +40,12 @@ jobs:
             npm install --registry=https://registry.npmjs.org/ --no-audit --no-fund playwright
           ./node_modules/.bin/playwright install --with-deps chromium
 
-      - name: Build isolated Razor application
-        working-directory: .ceiling-research/razor-unquoted-r4
+      - name: Stage and build isolated Razor application
         run: |
+          rm -rf /tmp/razor-r4-app
+          cp -a .ceiling-research/razor-unquoted-r4 /tmp/razor-r4-app
+          rm -rf /tmp/razor-r4-app/evidence /tmp/razor-r4-app/bin /tmp/razor-r4-app/obj
+          cd /tmp/razor-r4-app
           dotnet --info
           dotnet build razor-unquoted-r4.csproj -c Release --nologo
 
@@ -51,7 +54,7 @@ jobs:
           NODE_PATH: /tmp/razor-r4-node/node_modules
           R4_EVIDENCE_DIR: ${{ github.workspace }}/.ceiling-research/razor-unquoted-r4/evidence
         run: |
-          node .ceiling-research/razor-unquoted-r4/capture-r4.cjs
+          node /tmp/razor-r4-app/capture-r4.cjs
           printf 'WORKFLOW_RUN_ID=%s\nWORKFLOW_COMMIT=%s\n' \
             "${GITHUB_RUN_ID}" "${GITHUB_SHA}" \
             >> .ceiling-research/razor-unquoted-r4/evidence/RESULT.txt
