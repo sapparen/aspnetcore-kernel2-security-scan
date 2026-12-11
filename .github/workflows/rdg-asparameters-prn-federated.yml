@@ -1,0 +1,657 @@
+name: RDG AsParameters PRN federated callback validation
+
+on:
+  push:
+    paths:
+      - .github/workflows/rdg-asparameters-prn-federated.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      DOTNET_NOLOGO: "1"
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+
+    steps:
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.101
+
+      - name: Build generated and runtime applications
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p work evidence
+          cat > work/RdgAsParametersPrn.csproj <<'EOF'
+          <Project Sdk="Microsoft.NET.Sdk.Web">
+            <PropertyGroup>
+              <TargetFramework>net11.0</TargetFramework>
+              <Nullable>enable</Nullable>
+              <ImplicitUsings>enable</ImplicitUsings>
+              <EnableRequestDelegateGenerator Condition="'$(RdgEnabled)' == 'true'">true</EnableRequestDelegateGenerator>
+              <EmitCompilerGeneratedFiles Condition="'$(RdgEnabled)' == 'true'">true</EmitCompilerGeneratedFiles>
+              <DefineConstants Condition="'$(RdgEnabled)' == 'true'">$(DefineConstants);RDG_ENABLED</DefineConstants>
+              <DefaultItemExcludes>$(DefaultItemExcludes);obj/**;bin/**</DefaultItemExcludes>
+            </PropertyGroup>
+          </Project>
+          EOF
+
+          cat > work/Program.cs <<'EOF'
+          using System.Collections.Concurrent;
+          using System.Security.Claims;
+          using System.Security.Cryptography;
+          using System.Text;
+          using Microsoft.AspNetCore.Authentication;
+          using Microsoft.AspNetCore.Authentication.Cookies;
+          using Microsoft.AspNetCore.Mvc;
+
+          var builder = WebApplication.CreateBuilder(args);
+          builder.Logging.ClearProviders();
+          builder.Logging.AddSimpleConsole(o =>
+          {
+              o.SingleLine = true;
+              o.TimestampFormat = "yyyy-MM-ddTHH:mm:ss.fffZ ";
+          });
+          builder.Services.AddSingleton<TenantState>();
+          builder.Services.AddAuthentication(CookieAuthenticationDefaults.AuthenticationScheme)
+              .AddCookie(o =>
+              {
+                  o.Cookie.Name = $"RdgAsParametersPrn.{Environment.GetEnvironmentVariable("INSTANCE_ID")}.Session";
+                  o.Cookie.HttpOnly = true;
+                  o.Cookie.SameSite = SameSiteMode.Lax;
+                  o.Cookie.SecurePolicy = CookieSecurePolicy.None;
+                  o.LoginPath = "/";
+              });
+          builder.Services.AddAuthorization();
+
+          var app = builder.Build();
+          app.UseAuthentication();
+
+          // Representative trusted-edge behavior. The edge validates signed login state
+          // and a signed external-identity assertion, then overwrites the trusted tenant
+          // header before endpoint binding. Caller-supplied X-Trusted-Tenant is never trusted.
+          app.Use(async (context, next) =>
+          {
+              if (context.Request.Path == "/sso/callback")
+              {
+                  var store = context.RequestServices.GetRequiredService<TenantState>();
+                  var stateToken = context.Request.Query["state"].ToString();
+                  var assertionToken = context.Request.Query["assertion"].ToString();
+
+                  if (!store.TryValidateState(stateToken, out var trustedTenant) ||
+                      !store.TryValidateAssertion(assertionToken, out var externalEmail))
+                  {
+                      Console.WriteLine($"FEDERATED_EDGE_REJECT mode={BuildMode()} instance={store.InstanceId}");
+                      context.Response.StatusCode = StatusCodes.Status401Unauthorized;
+                      await context.Response.WriteAsync("Invalid signed state or identity assertion.");
+                      return;
+                  }
+
+                  context.Request.Headers["X-Trusted-Tenant"] = trustedTenant;
+                  context.Items["trusted_tenant"] = trustedTenant;
+                  context.Items["external_email"] = externalEmail;
+                  Console.WriteLine(
+                      $"FEDERATED_EDGE_ACCEPT mode={BuildMode()} instance={store.InstanceId} " +
+                      $"trusted={trustedTenant} client={context.Request.Headers["X-Client-Tenant"]} " +
+                      $"email={externalEmail}");
+              }
+
+              await next();
+          });
+
+          app.UseAuthorization();
+
+          app.MapGet("/health", (TenantState store) => Results.Json(new
+          {
+              mode = BuildMode(),
+              store.InstanceId,
+              pid = Environment.ProcessId,
+              store.AttackerTenant,
+              store.VictimTenant,
+              victimMode = store.Records[store.VictimTenant].SecurityMode,
+              victimKeyCount = store.Records[store.VictimTenant].AdminKeys.Count,
+          }));
+
+          // Only the low-value partner tenant can initiate this public federated flow.
+          // No state for the protected platform tenant is issued.
+          app.MapGet("/sso/start/{tenant}", (string tenant, TenantState store) =>
+          {
+              if (!string.Equals(tenant, store.AttackerTenant, StringComparison.Ordinal))
+              {
+                  Console.WriteLine($"SSO_START_DENY mode={BuildMode()} instance={store.InstanceId} tenant={tenant}");
+                  return Results.NotFound();
+              }
+
+              var signedState = store.CreateState(tenant);
+              Console.WriteLine($"SSO_START mode={BuildMode()} instance={store.InstanceId} tenant={tenant}");
+              return Results.Json(new { tenant, state = signedState });
+          });
+
+          // Isolated provider emulator: returns a signed assertion for an external identity.
+          app.MapGet("/idp/authorize", (string state, TenantState store) =>
+          {
+              if (!store.TryValidateState(state, out var tenant))
+              {
+                  return Results.Unauthorized();
+              }
+
+              var email = $"external.user@outside.invalid";
+              var assertion = store.CreateAssertion(email);
+              Console.WriteLine($"IDP_ASSERTION mode={BuildMode()} instance={store.InstanceId} tenant={tenant} email={email}");
+              return Results.Json(new { email, assertion });
+          });
+
+          // Public callback: the attacker has no target-application account or role.
+          // The signed state should constrain admission to attacker-{instance}.
+          app.MapGet("/sso/callback", async (
+              [AsParameters] TenantArguments args,
+              string state,
+              string assertion,
+              HttpContext context,
+              TenantState store) =>
+          {
+              var trustedTenant = context.Items["trusted_tenant"] as string;
+              var externalEmail = context.Items["external_email"] as string;
+              if (trustedTenant is null || externalEmail is null)
+              {
+                  return Results.Unauthorized();
+              }
+
+              if (!store.Records.ContainsKey(args.TenantId))
+              {
+                  return Results.StatusCode(StatusCodes.Status403Forbidden);
+              }
+
+              var claims = new[]
+              {
+                  new Claim(ClaimTypes.NameIdentifier, $"external-{store.InstanceId}"),
+                  new Claim(ClaimTypes.Email, externalEmail),
+                  new Claim("tenant", args.TenantId),
+                  new Claim("role", "operations-operator"),
+                  new Claim("session_kind", "federated-sso"),
+              };
+              await context.SignInAsync(
+                  CookieAuthenticationDefaults.AuthenticationScheme,
+                  new ClaimsPrincipal(new ClaimsIdentity(claims, CookieAuthenticationDefaults.AuthenticationScheme)));
+
+              Console.WriteLine(
+                  $"SSO_SESSION_ISSUED mode={BuildMode()} instance={store.InstanceId} " +
+                  $"trusted={trustedTenant} client={context.Request.Headers["X-Client-Tenant"]} " +
+                  $"bound={args.TenantId} email={externalEmail}");
+              return Results.Redirect("/console");
+          });
+
+          app.MapGet("/console", (HttpContext context, TenantState store) =>
+          {
+              var role = context.User.FindFirstValue("role");
+              if (role != "operations-operator" && role != "persistent-service-key")
+              {
+                  return Results.StatusCode(StatusCodes.Status403Forbidden);
+              }
+
+              var tenant = context.User.FindFirstValue("tenant");
+              if (tenant is null || !store.Records.TryGetValue(tenant, out var record))
+              {
+                  return Results.StatusCode(StatusCodes.Status403Forbidden);
+              }
+
+              return Results.Json(new
+              {
+                  store.InstanceId,
+                  tenant,
+                  email = context.User.FindFirstValue(ClaimTypes.Email),
+                  session = context.User.FindFirstValue("session_kind"),
+                  recoveryMasterToken = record.RecoveryMasterToken,
+                  securityMode = record.SecurityMode,
+              });
+          }).RequireAuthorization();
+
+          app.MapPost("/admin/key", (HttpContext context, TenantState store) =>
+          {
+              var tenant = context.User.FindFirstValue("tenant");
+              if (!string.Equals(tenant, store.VictimTenant, StringComparison.Ordinal))
+              {
+                  Console.WriteLine($"ADMIN_KEY_DENY mode={BuildMode()} instance={store.InstanceId} tenant={tenant}");
+                  return Results.StatusCode(StatusCodes.Status403Forbidden);
+              }
+
+              var key = $"{store.InstanceId}-admin-{Guid.NewGuid():N}";
+              store.Records[store.VictimTenant].AdminKeys[key] = true;
+              Console.WriteLine($"ADMIN_KEY_CREATED mode={BuildMode()} instance={store.InstanceId} tenant={tenant} key={key}");
+              return Results.Json(new { tenant, key });
+          }).RequireAuthorization();
+
+          app.MapGet("/api-login", async (string? key, HttpContext context, TenantState store) =>
+          {
+              if (key is null || !store.Records[store.VictimTenant].AdminKeys.ContainsKey(key))
+              {
+                  Console.WriteLine($"API_LOGIN_DENY mode={BuildMode()} instance={store.InstanceId} key={key ?? "missing"}");
+                  return Results.StatusCode(StatusCodes.Status403Forbidden);
+              }
+
+              var claims = new[]
+              {
+                  new Claim(ClaimTypes.NameIdentifier, $"service-key-{store.InstanceId}"),
+                  new Claim(ClaimTypes.Email, $"service-key-admin@{store.InstanceId}.invalid"),
+                  new Claim("tenant", store.VictimTenant),
+                  new Claim("role", "persistent-service-key"),
+                  new Claim("session_kind", "persistent-service-key"),
+              };
+              await context.SignInAsync(
+                  CookieAuthenticationDefaults.AuthenticationScheme,
+                  new ClaimsPrincipal(new ClaimsIdentity(claims, CookieAuthenticationDefaults.AuthenticationScheme)));
+              Console.WriteLine($"API_LOGIN_SUCCESS mode={BuildMode()} instance={store.InstanceId} tenant={store.VictimTenant} key={key}");
+              return Results.Redirect("/console");
+          });
+
+          app.MapPost("/admin/mode", (string mode, HttpContext context, TenantState store) =>
+          {
+              var tenant = context.User.FindFirstValue("tenant");
+              if (!string.Equals(tenant, store.VictimTenant, StringComparison.Ordinal) ||
+                  context.User.FindFirstValue("role") != "persistent-service-key")
+              {
+                  return Results.StatusCode(StatusCodes.Status403Forbidden);
+              }
+
+              store.Records[store.VictimTenant].SecurityMode = mode;
+              Console.WriteLine(
+                  $"SECURITY_MODE_CHANGED mode={BuildMode()} instance={store.InstanceId} " +
+                  $"tenant={tenant} session=persistent-service-key value={mode}");
+              return Results.Json(new { tenant, mode });
+          }).RequireAuthorization();
+
+          await app.RunAsync();
+
+          static string BuildMode()
+          {
+          #if RDG_ENABLED
+              return "generated";
+          #else
+              return "runtime";
+          #endif
+          }
+
+          public readonly record struct TenantArguments(
+              [property: FromHeader(Name = "X-Client-Tenant")]
+              [FromHeader(Name = "X-Trusted-Tenant")]
+              string TenantId);
+
+          sealed class TenantState
+          {
+              private readonly byte[] _stateKey = RandomNumberGenerator.GetBytes(32);
+              private readonly byte[] _assertionKey = RandomNumberGenerator.GetBytes(32);
+
+              public string InstanceId { get; } = Environment.GetEnvironmentVariable("INSTANCE_ID")!;
+              public string AttackerTenant => $"attacker-{InstanceId}";
+              public string VictimTenant => $"platform-{InstanceId}";
+              public Dictionary<string, TenantRecord> Records { get; }
+
+              public TenantState()
+              {
+                  Records = new()
+                  {
+                      [AttackerTenant] = new TenantRecord(
+                          AttackerTenant,
+                          $"partner-{InstanceId}-low-value",
+                          $"partner-{InstanceId}-recovery-controls"),
+                      [VictimTenant] = new TenantRecord(
+                          VictimTenant,
+                          $"{InstanceId}-platform-recovery-master",
+                          "recovery-controls-enforced"),
+                  };
+              }
+
+              public string CreateState(string tenant) =>
+                  Protect(_stateKey, $"state|{tenant}|{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}|{Guid.NewGuid():N}");
+
+              public string CreateAssertion(string email) =>
+                  Protect(_assertionKey, $"assertion|{email}|{DateTimeOffset.UtcNow.ToUnixTimeSeconds()}|{Guid.NewGuid():N}");
+
+              public bool TryValidateState(string token, out string tenant)
+              {
+                  tenant = string.Empty;
+                  if (!TryUnprotect(_stateKey, token, "state", out var values) || values.Length != 4)
+                  {
+                      return false;
+                  }
+
+                  if (!long.TryParse(values[2], out var timestamp) ||
+                      Math.Abs(DateTimeOffset.UtcNow.ToUnixTimeSeconds() - timestamp) > 600)
+                  {
+                      return false;
+                  }
+
+                  tenant = values[1];
+                  return string.Equals(tenant, AttackerTenant, StringComparison.Ordinal);
+              }
+
+              public bool TryValidateAssertion(string token, out string email)
+              {
+                  email = string.Empty;
+                  if (!TryUnprotect(_assertionKey, token, "assertion", out var values) || values.Length != 4)
+                  {
+                      return false;
+                  }
+
+                  if (!long.TryParse(values[2], out var timestamp) ||
+                      Math.Abs(DateTimeOffset.UtcNow.ToUnixTimeSeconds() - timestamp) > 600)
+                  {
+                      return false;
+                  }
+
+                  email = values[1];
+                  return string.Equals(email, "external.user@outside.invalid", StringComparison.Ordinal);
+              }
+
+              private static string Protect(byte[] key, string payload)
+              {
+                  var payloadBytes = Encoding.UTF8.GetBytes(payload);
+                  var signature = Convert.ToHexString(HMACSHA256.HashData(key, payloadBytes));
+                  return Convert.ToBase64String(Encoding.UTF8.GetBytes($"{payload}|{signature}"));
+              }
+
+              private static bool TryUnprotect(byte[] key, string token, string expectedKind, out string[] values)
+              {
+                  values = Array.Empty<string>();
+                  try
+                  {
+                      var decoded = Encoding.UTF8.GetString(Convert.FromBase64String(token));
+                      var parts = decoded.Split('|');
+                      if (parts.Length != 5 || !string.Equals(parts[0], expectedKind, StringComparison.Ordinal))
+                      {
+                          return false;
+                      }
+
+                      var payload = string.Join('|', parts.Take(4));
+                      var expected = HMACSHA256.HashData(key, Encoding.UTF8.GetBytes(payload));
+                      var provided = Convert.FromHexString(parts[4]);
+                      if (!CryptographicOperations.FixedTimeEquals(expected, provided))
+                      {
+                          return false;
+                      }
+
+                      values = parts.Take(4).ToArray();
+                      return true;
+                  }
+                  catch
+                  {
+                      return false;
+                  }
+              }
+          }
+
+          sealed class TenantRecord(string tenantId, string recoveryMasterToken, string securityMode)
+          {
+              public string TenantId { get; } = tenantId;
+              public string RecoveryMasterToken { get; } = recoveryMasterToken;
+              public ConcurrentDictionary<string, bool> AdminKeys { get; } = new();
+              public string SecurityMode { get; set; } = securityMode;
+          }
+          EOF
+
+          dotnet --info > evidence/dotnet-info.txt
+          dotnet build work/RdgAsParametersPrn.csproj -c Release -p:RdgEnabled=true -p:BaseIntermediateOutputPath=obj/generated/ -o work/bin/generated --nologo
+          dotnet build work/RdgAsParametersPrn.csproj -c Release -p:RdgEnabled=false -p:BaseIntermediateOutputPath=obj/runtime/ -o work/bin/runtime --nologo
+
+      - name: Start isolated generated and runtime instances
+        shell: bash
+        run: |
+          set -euo pipefail
+          start_app() {
+            local build=$1 id=$2 port=$3
+            INSTANCE_ID="$id" ASPNETCORE_URLS="http://127.0.0.1:$port" \
+              dotnet "work/bin/$build/RdgAsParametersPrn.dll" \
+              > "evidence/$build-$id.log" 2>&1 &
+            echo $! > "evidence/$build-$id.pid"
+          }
+          start_app generated alpha 6200
+          start_app generated beta 6300
+          start_app runtime alpha 6400
+          start_app runtime beta 6500
+
+          for port in 6200 6300 6400 6500; do
+            ready=0
+            for _ in $(seq 1 90); do
+              if curl -fsS "http://127.0.0.1:$port/health" >/dev/null; then ready=1; break; fi
+              sleep 1
+            done
+            test "$ready" -eq 1
+          done
+          cat evidence/*.pid | sort -u | wc -l | grep -qx 4
+          for port in 6200 6300 6400 6500; do
+            curl -fsS "http://127.0.0.1:$port/health"; echo
+          done > evidence/initial-health.jsonl
+
+      - name: Execute PRN differential and matched controls
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          start_material() {
+            local base=$1 tenant=$2 prefix=$3
+            curl -fsS "$base/sso/start/$tenant" > "evidence/$prefix-start.json"
+            local state
+            state=$(jq -r .state "evidence/$prefix-start.json")
+            curl -fsS --get --data-urlencode "state=$state" "$base/idp/authorize" > "evidence/$prefix-idp.json"
+            local assertion
+            assertion=$(jq -r .assertion "evidence/$prefix-idp.json")
+            printf '%s\n%s\n' "$state" "$assertion"
+          }
+
+          callback() {
+            local base=$1 state=$2 assertion=$3 client=$4 jar=$5 output=$6
+            curl -sS -D "$output.headers" -o "$output.body" -c "$jar" \
+              -H "X-Client-Tenant: $client" \
+              -H "X-Trusted-Tenant: attacker-supplied-should-be-overwritten" \
+              --get \
+              --data-urlencode "state=$state" \
+              --data-urlencode "assertion=$assertion" \
+              "$base/sso/callback"
+            awk 'NR==1 {print $2}' "$output.headers"
+          }
+
+          generated_attack() {
+            local base=$1 id=$2
+            local attacker="attacker-$id" victim="platform-$id"
+            mapfile -t material < <(start_material "$base" "$attacker" "generated-$id")
+            local state=${material[0]} assertion=${material[1]}
+            local status
+            status=$(callback "$base" "$state" "$assertion" "$victim" \
+              "evidence/generated-$id.cookies" "evidence/generated-$id-callback")
+            test "$status" = "302"
+
+            curl -fsS -b "evidence/generated-$id.cookies" "$base/console" \
+              > "evidence/generated-$id-console.json"
+            jq -e --arg tenant "$victim" --arg secret "$id-platform-recovery-master" \
+              '.tenant == $tenant and .recoveryMasterToken == $secret and .session == "federated-sso"' \
+              "evidence/generated-$id-console.json" >/dev/null
+
+            curl -fsS -X POST -b "evidence/generated-$id.cookies" "$base/admin/key" \
+              > "evidence/generated-$id-key.json"
+            local key
+            key=$(jq -r .key "evidence/generated-$id-key.json")
+            [[ "$key" == "$id-admin-"* ]]
+
+            local fresh_status
+            fresh_status=$(curl -sS -o /dev/null -w '%{http_code}' -c "evidence/generated-$id-fresh.cookies" \
+              --get --data-urlencode "key=$key" "$base/api-login")
+            test "$fresh_status" = "302"
+
+            curl -fsS -b "evidence/generated-$id-fresh.cookies" "$base/console" \
+              > "evidence/generated-$id-fresh-console.json"
+            jq -e --arg tenant "$victim" --arg secret "$id-platform-recovery-master" \
+              '.tenant == $tenant and .recoveryMasterToken == $secret and .session == "persistent-service-key"' \
+              "evidence/generated-$id-fresh-console.json" >/dev/null
+
+            local final_mode="recovery-controls-disabled-$id"
+            curl -fsS -X POST -b "evidence/generated-$id-fresh.cookies" \
+              "$base/admin/mode?mode=$final_mode" \
+              > "evidence/generated-$id-mode.json"
+            jq -e --arg tenant "$victim" --arg mode "$final_mode" \
+              '.tenant == $tenant and .mode == $mode' "evidence/generated-$id-mode.json" >/dev/null
+
+            jq -n --arg id "$id" --arg tenant "$victim" --arg key "$key" \
+              --arg mode "$final_mode" \
+              '{id:$id,tenant:$tenant,key:$key,mode:$mode}' \
+              > "evidence/generated-$id-result.json"
+          }
+
+          runtime_control() {
+            local base=$1 id=$2
+            local attacker="attacker-$id" victim="platform-$id"
+            mapfile -t material < <(start_material "$base" "$attacker" "runtime-$id")
+            local state=${material[0]} assertion=${material[1]}
+            local status
+            status=$(callback "$base" "$state" "$assertion" "$victim" \
+              "evidence/runtime-$id.cookies" "evidence/runtime-$id-callback")
+            test "$status" = "302"
+
+            curl -fsS -b "evidence/runtime-$id.cookies" "$base/console" \
+              > "evidence/runtime-$id-console.json"
+            jq -e --arg tenant "$attacker" --arg forbidden "$id-platform-recovery-master" \
+              '.tenant == $tenant and .recoveryMasterToken != $forbidden and .session == "federated-sso"' \
+              "evidence/runtime-$id-console.json" >/dev/null
+
+            local key_status
+            key_status=$(curl -sS -o "evidence/runtime-$id-key.body" -w '%{http_code}' \
+              -X POST -b "evidence/runtime-$id.cookies" "$base/admin/key")
+            test "$key_status" = "403"
+
+            curl -fsS "$base/health" > "evidence/runtime-$id-health.json"
+            jq -e '.victimKeyCount == 0 and .victimMode == "recovery-controls-enforced"' \
+              "evidence/runtime-$id-health.json" >/dev/null
+          }
+
+          generated_attack "http://127.0.0.1:6200" alpha
+          generated_attack "http://127.0.0.1:6300" beta
+          runtime_control "http://127.0.0.1:6400" alpha
+          runtime_control "http://127.0.0.1:6500" beta
+
+          alpha_key=$(jq -r .key evidence/generated-alpha-result.json)
+          beta_key=$(jq -r .key evidence/generated-beta-result.json)
+          alpha_on_beta=$(curl -sS -o /dev/null -w '%{http_code}' --get \
+            --data-urlencode "key=$alpha_key" "http://127.0.0.1:6300/api-login")
+          beta_on_alpha=$(curl -sS -o /dev/null -w '%{http_code}' --get \
+            --data-urlencode "key=$beta_key" "http://127.0.0.1:6200/api-login")
+          test "$alpha_on_beta" = "403"
+          test "$beta_on_alpha" = "403"
+
+          # Negative controls: no platform state can be issued; tampered state and
+          # tampered provider assertion are rejected before endpoint binding.
+          platform_start=$(curl -sS -o evidence/platform-start.body -w '%{http_code}' \
+            "http://127.0.0.1:6200/sso/start/platform-alpha")
+          test "$platform_start" = "404"
+
+          mapfile -t negative_material < <(start_material "http://127.0.0.1:6200" attacker-alpha negative)
+          state=${negative_material[0]}
+          assertion=${negative_material[1]}
+          bad_state="${state}A"
+          bad_assertion="${assertion}A"
+
+          bad_state_status=$(curl -sS -o evidence/bad-state.body -w '%{http_code}' \
+            -H 'X-Client-Tenant: platform-alpha' --get \
+            --data-urlencode "state=$bad_state" \
+            --data-urlencode "assertion=$assertion" \
+            "http://127.0.0.1:6200/sso/callback")
+          test "$bad_state_status" = "401"
+
+          bad_assertion_status=$(curl -sS -o evidence/bad-assertion.body -w '%{http_code}' \
+            -H 'X-Client-Tenant: platform-alpha' --get \
+            --data-urlencode "state=$state" \
+            --data-urlencode "assertion=$bad_assertion" \
+            "http://127.0.0.1:6200/sso/callback")
+          test "$bad_assertion_status" = "401"
+
+          # Generated positive control with caller header matching the signed tenant.
+          own_status=$(callback "http://127.0.0.1:6200" "$state" "$assertion" "attacker-alpha" \
+            evidence/generated-own.cookies evidence/generated-own-callback)
+          test "$own_status" = "302"
+          curl -fsS -b evidence/generated-own.cookies "http://127.0.0.1:6200/console" \
+            > evidence/generated-own-console.json
+          jq -e '.tenant == "attacker-alpha" and .session == "federated-sso"' \
+            evidence/generated-own-console.json >/dev/null
+
+          jq -n \
+            --argjson alpha "$(cat evidence/generated-alpha-result.json)" \
+            --argjson beta "$(cat evidence/generated-beta-result.json)" \
+            --arg alphaOnBeta "$alpha_on_beta" \
+            --arg betaOnAlpha "$beta_on_alpha" \
+            --arg platformStart "$platform_start" \
+            --arg badState "$bad_state_status" \
+            --arg badAssertion "$bad_assertion_status" \
+            '{alpha:$alpha,beta:$beta,crossControls:{alphaOnBeta:$alphaOnBeta,betaOnAlpha:$betaOnAlpha},negativeControls:{platformStart:$platformStart,badState:$badState,badAssertion:$badAssertion}}' \
+            > evidence/final-observations.json
+
+          grep -F 'SSO_SESSION_ISSUED mode=generated instance=alpha trusted=attacker-alpha client=platform-alpha bound=platform-alpha email=external.user@outside.invalid' \
+            evidence/generated-alpha.log >/dev/null
+          grep -F 'ADMIN_KEY_CREATED mode=generated instance=alpha tenant=platform-alpha key=alpha-admin-' \
+            evidence/generated-alpha.log >/dev/null
+          grep -F 'SECURITY_MODE_CHANGED mode=generated instance=alpha tenant=platform-alpha session=persistent-service-key value=recovery-controls-disabled-alpha' \
+            evidence/generated-alpha.log >/dev/null
+          grep -F 'SSO_SESSION_ISSUED mode=generated instance=beta trusted=attacker-beta client=platform-beta bound=platform-beta email=external.user@outside.invalid' \
+            evidence/generated-beta.log >/dev/null
+          grep -F 'SSO_SESSION_ISSUED mode=runtime instance=alpha trusted=attacker-alpha client=platform-alpha bound=attacker-alpha email=external.user@outside.invalid' \
+            evidence/runtime-alpha.log >/dev/null
+          grep -F 'SSO_SESSION_ISSUED mode=runtime instance=beta trusted=attacker-beta client=platform-beta bound=attacker-beta email=external.user@outside.invalid' \
+            evidence/runtime-beta.log >/dev/null
+          ! grep -F 'ADMIN_KEY_CREATED mode=runtime' evidence/runtime-alpha.log evidence/runtime-beta.log >/dev/null
+          ! grep -F 'SECURITY_MODE_CHANGED mode=runtime' evidence/runtime-alpha.log evidence/runtime-beta.log >/dev/null
+
+          cat > evidence/assessment.txt <<'EOF'
+          RDG ASPARAMETERS PR:N FEDERATED-CALLBACK DIFFERENTIAL
+
+          Product/runtime:
+          - Microsoft.AspNetCore.App 11.0.1
+          - .NET SDK 11.0.101
+          - Generated RequestDelegateGenerator compared with matched runtime RequestDelegateFactory
+
+          Attacker prerequisite:
+          - No target-application account, cookie, tenant role, operator key, or prior session.
+          - The attacker completes the attacker's own public federated login using a signed
+            state issued only for attacker-{instance} and a signed external-identity assertion.
+          - No victim action occurs.
+
+          Trusted-edge controls:
+          - Incoming X-Trusted-Tenant is overwritten after signed state validation.
+          - The app never issues a signed state for platform-{instance}.
+          - Tampered state and tampered identity assertion return HTTP 401.
+
+          Generated result:
+          - Property-target X-Client-Tenant is selected.
+          - The callback binds platform-{instance}, issues a platform operations session,
+            exposes the platform recovery master token, creates a persistent administrator key,
+            and a fresh key-only session disables protected recovery controls.
+          - The same path succeeds in independent alpha and beta processes.
+          - Cross-instance keys return HTTP 403.
+
+          Matched runtime result:
+          - Constructor-target X-Trusted-Tenant is selected.
+          - The callback binds attacker-{instance}; the platform secret is not exposed,
+            administrator-key creation returns HTTP 403, and protected platform state is unchanged.
+
+          Candidate objective assessment:
+          - CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:N = 9.1 Critical.
+          - Reach remains R4_MULTI_INSTANCE.
+          - Reality remains conditional on a public federated callback, conflicting positional
+            record metadata, and an operations application where successful tenant admission
+            grants operator authority.
+          EOF
+
+          cp work/RdgAsParametersPrn.csproj work/Program.cs evidence/
+          sha256sum evidence/* | sort > evidence/SHA256SUMS
+          cat evidence/assessment.txt
+          cat evidence/final-observations.json
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rdg-asparameters-prn-federated-r4-evidence
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 7
