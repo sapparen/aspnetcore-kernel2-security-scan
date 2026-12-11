@@ -41,9 +41,10 @@ jobs:
           ./node_modules/.bin/playwright install --with-deps chromium
 
       - name: Build isolated Razor application
+        working-directory: .ceiling-research/razor-unquoted-r4
         run: |
           dotnet --info
-          dotnet build .ceiling-research/razor-unquoted-r4/razor-unquoted-r4.csproj -c Release --nologo
+          dotnet build razor-unquoted-r4.csproj -c Release --nologo
 
       - name: Run two-instance validation
         env:
@@ -59,6 +60,7 @@ jobs:
             .ceiling-research/razor-unquoted-r4/Pages/Notes.cshtml \
             .ceiling-research/razor-unquoted-r4/Pages/Notes.cshtml.cs \
             .ceiling-research/razor-unquoted-r4/razor-unquoted-r4.csproj \
+            .ceiling-research/razor-unquoted-r4/global.json \
             > .ceiling-research/razor-unquoted-r4/evidence/SOURCE_SHA256SUMS
           cat .ceiling-research/razor-unquoted-r4/evidence/RESULT.txt
 
@@ -73,5 +75,6 @@ jobs:
             .ceiling-research/razor-unquoted-r4/Models
             .ceiling-research/razor-unquoted-r4/Pages
             .ceiling-research/razor-unquoted-r4/razor-unquoted-r4.csproj
+            .ceiling-research/razor-unquoted-r4/global.json
           if-no-files-found: error
           retention-days: 30
