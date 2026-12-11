@@ -1,0 +1,137 @@
+name: MsQuic UAF first-party Close realism gate
+
+on:
+  push:
+    branches:
+      - research/msquic-uaf-firstparty-close-20261211
+    paths:
+      - ".ceiling-research/msquic-uaf-firstparty-close/**"
+      - ".github/workflows/msquic-uaf-firstparty-close.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  firstparty-close-realism-gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 75
+    env:
+      MSQUIC_COMMIT: 52cd4a7521c767edb4f94407e45c4f8db59e017d
+      OPENSSL_TAG: openssl-3.5.10
+      OPENSSL_ROOT_DIR: /opt/openssl-3.5.10
+      OPENSSL_CONF: /etc/ssl/openssl.cnf
+      PKG_CONFIG_PATH: /opt/openssl-3.5.10/lib/pkgconfig
+      LD_LIBRARY_PATH: /opt/openssl-3.5.10/lib
+      MSQUIC_DIR: ${{ github.workspace }}/_msquic/source
+      EVIDENCE_DIR: ${{ github.workspace }}/evidence/msquic-uaf-firstparty-close
+
+    steps:
+      - name: Checkout isolated research branch
+        uses: actions/checkout@v4
+
+      - name: Install native build dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config perl \
+            libnuma-dev openssl ca-certificates
+          mkdir -p "$EVIDENCE_DIR" "$(dirname "$MSQUIC_DIR")"
+          {
+            uname -a
+            cmake --version
+            gcc --version
+          } > "$EVIDENCE_DIR/environment-bootstrap.txt" 2>&1
+
+      - name: Build pinned OpenSSL 3.5 runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch "$OPENSSL_TAG" \
+            https://github.com/openssl/openssl.git "$GITHUB_WORKSPACE/_openssl"
+          cd "$GITHUB_WORKSPACE/_openssl"
+          ./Configure linux-x86_64 shared no-tests \
+            --prefix="$OPENSSL_ROOT_DIR" --libdir=lib \
+            > "$EVIDENCE_DIR/openssl-configure.log" 2>&1
+          make -j2 > "$EVIDENCE_DIR/openssl-build.log" 2>&1
+          sudo make install_sw > "$EVIDENCE_DIR/openssl-install.log" 2>&1
+          "$OPENSSL_ROOT_DIR/bin/openssl" version -a \
+            > "$EVIDENCE_DIR/openssl-version.txt"
+          git rev-parse HEAD > "$EVIDENCE_DIR/openssl-commit.txt"
+
+      - name: Materialize pinned MsQuic and apply isolated Close reproducer
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf "$MSQUIC_DIR"
+          mkdir -p "$MSQUIC_DIR"
+          git -C "$MSQUIC_DIR" init
+          git -C "$MSQUIC_DIR" remote add origin https://github.com/microsoft/msquic.git
+          git -C "$MSQUIC_DIR" fetch --depth 1 origin "$MSQUIC_COMMIT"
+          git -C "$MSQUIC_DIR" checkout --detach FETCH_HEAD
+          git -C "$MSQUIC_DIR" submodule update --init --recursive
+          git -C "$MSQUIC_DIR" apply \
+            "$GITHUB_WORKSPACE/.ceiling-research/msquic-uaf-firstparty-close/uaf-firstparty-close.patch"
+          git -C "$MSQUIC_DIR" rev-parse HEAD > "$EVIDENCE_DIR/msquic-commit.txt"
+          git -C "$MSQUIC_DIR" diff > "$EVIDENCE_DIR/uaf-firstparty-close-applied.diff"
+
+      - name: Build ASan and UBSan test binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S "$MSQUIC_DIR" -B "$MSQUIC_DIR/build-asan-tests" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Debug \
+            -DQUIC_TLS_LIB=openssl \
+            -DQUIC_USE_EXTERNAL_OPENSSL=ON \
+            -DOPENSSL_ROOT_DIR="$OPENSSL_ROOT_DIR" \
+            -DQUIC_BUILD_TEST=ON \
+            -DQUIC_BUILD_TOOLS=OFF \
+            -DQUIC_BUILD_PERF=OFF \
+            -DQUIC_ENABLE_LOGGING=OFF \
+            -DQUIC_ENABLE_ASAN=ON \
+            -DQUIC_ENABLE_UBSAN=ON \
+            > "$EVIDENCE_DIR/msquic-asan-configure.log" 2>&1
+          cmake --build "$MSQUIC_DIR/build-asan-tests" --target msquictest -j2 \
+            > "$EVIDENCE_DIR/msquic-asan-build.log" 2>&1
+
+      - name: Build release observation binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          cmake -S "$MSQUIC_DIR" -B "$MSQUIC_DIR/build-release-tests" -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DQUIC_TLS_LIB=openssl \
+            -DQUIC_USE_EXTERNAL_OPENSSL=ON \
+            -DOPENSSL_ROOT_DIR="$OPENSSL_ROOT_DIR" \
+            -DQUIC_BUILD_TEST=ON \
+            -DQUIC_BUILD_TOOLS=OFF \
+            -DQUIC_BUILD_PERF=OFF \
+            -DQUIC_ENABLE_LOGGING=OFF \
+            > "$EVIDENCE_DIR/msquic-release-configure.log" 2>&1
+          cmake --build "$MSQUIC_DIR/build-release-tests" --target msquictest -j2 \
+            > "$EVIDENCE_DIR/msquic-release-build.log" 2>&1
+
+      - name: Run first-party Close realism gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          chmod +x .ceiling-research/msquic-uaf-firstparty-close/run-firstparty-close-gate.sh
+          .ceiling-research/msquic-uaf-firstparty-close/run-firstparty-close-gate.sh \
+            "$MSQUIC_DIR" "$EVIDENCE_DIR"
+          cat "$EVIDENCE_DIR/firstparty-close-gate-result.txt"
+          grep -F 'LIVE_CLOSE_CONTROL_EXIT=0' "$EVIDENCE_DIR/firstparty-close-gate-result.txt"
+          grep -F 'POINTER_CLEAR_CONTROL_EXIT=0' "$EVIDENCE_DIR/firstparty-close-gate-result.txt"
+          grep -F 'ASAN_HEAP_USE_AFTER_FREE=true' "$EVIDENCE_DIR/firstparty-close-gate-result.txt"
+          grep -F 'FIRST_PARTY_CLOSE_FRAME=true' "$EVIDENCE_DIR/firstparty-close-gate-result.txt"
+          grep -F 'FIRST_PARTY_CLOSE_REALISM_GATE=PASS' "$EVIDENCE_DIR/firstparty-close-gate-result.txt"
+
+      - name: Upload first-party Close evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: msquic-uaf-firstparty-close-${{ github.run_id }}
+          path: evidence/msquic-uaf-firstparty-close
+          if-no-files-found: warn
+          retention-days: 30
