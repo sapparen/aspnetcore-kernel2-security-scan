@@ -34,20 +34,29 @@ await new Promise((resolve, reject) => {
 const browser = await chromium.launch({ headless: true, args: ['--no-sandbox'] });
 const view = { viewport: { width: 1440, height: 900 }, deviceScaleFactor: 1 };
 
-async function createPublicRequest(base, claim) {
+async function createPublicRequest(base) {
   const response = await fetch(`${base}/public/request`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: new URLSearchParams({ claim }),
+    body: new URLSearchParams({ request: 'external-access' }),
     redirect: 'manual',
   });
   if (response.status !== 302) {
     throw new Error(`public request status ${response.status}`);
   }
+  const location = response.headers.get('location');
+  if (!location) {
+    throw new Error('public request did not return a claim location');
+  }
+  const claim = new URL(location, base).searchParams.get('claim');
+  if (!claim?.startsWith('claim_') || claim.length < 32) {
+    throw new Error(`invalid server-generated claim ${claim}`);
+  }
+  return claim;
 }
 
-async function generatedAttack(base, id, claim, screenshots = false) {
-  await createPublicRequest(base, claim);
+async function generatedAttack(base, id, screenshots = false) {
+  const claim = await createPublicRequest(base);
 
   const attacker = await browser.newContext(view);
   const attackerPage = await attacker.newPage();
@@ -120,8 +129,8 @@ async function generatedAttack(base, id, claim, screenshots = false) {
   return { id, claim, key, secret: `${id}-pr-none-recovery-master-token`, mode: finalMode };
 }
 
-async function runtimeControl(base, id, claim) {
-  await createPublicRequest(base, claim);
+async function runtimeControl(base, id) {
+  const claim = await createPublicRequest(base);
 
   const reviewer = await browser.newContext(view);
   const reviewerPage = await reviewer.newPage();
@@ -156,13 +165,8 @@ async function runtimeControl(base, id, claim) {
   return { id, claim, status: 415, health };
 }
 
-const alphaClaim = 'claim_alpha_4ab66f76d66743eab46bf1c2f84c0817';
-const betaClaim = 'claim_beta_16960291e2e34d1a81b842b5399fbaf0';
-const runtimeAlphaClaim = 'runtime_alpha_e4ed155c2c3f4d3dbbb6c7923c2a378b';
-const runtimeBetaClaim = 'runtime_beta_1040a64033b74cc5bef40d76edb9ac47';
-
-const alpha = await generatedAttack('http://127.0.0.1:5200', 'alpha', alphaClaim, true);
-const beta = await generatedAttack('http://127.0.0.1:5300', 'beta', betaClaim, false);
+const alpha = await generatedAttack('http://127.0.0.1:5200', 'alpha', true);
+const beta = await generatedAttack('http://127.0.0.1:5300', 'beta', false);
 
 const alphaOnBeta = await fetch(`http://127.0.0.1:5300/api-login?key=${encodeURIComponent(alpha.key)}`, { redirect: 'manual' }).then(r => r.status);
 const betaOnAlpha = await fetch(`http://127.0.0.1:5200/api-login?key=${encodeURIComponent(beta.key)}`, { redirect: 'manual' }).then(r => r.status);
@@ -170,8 +174,8 @@ if (alphaOnBeta !== 403 || betaOnAlpha !== 403) {
   throw new Error(`cross-instance key control failed ${alphaOnBeta}/${betaOnAlpha}`);
 }
 
-const runtimeAlpha = await runtimeControl('http://127.0.0.1:5400', 'alpha', runtimeAlphaClaim);
-const runtimeBeta = await runtimeControl('http://127.0.0.1:5500', 'beta', runtimeBetaClaim);
+const runtimeAlpha = await runtimeControl('http://127.0.0.1:5400', 'alpha');
+const runtimeBeta = await runtimeControl('http://127.0.0.1:5500', 'beta');
 
 fs.writeFileSync(
   path.join(out, 'browser-observations.json'),

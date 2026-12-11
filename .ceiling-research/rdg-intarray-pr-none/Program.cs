@@ -74,24 +74,14 @@ app.MapGet("/reviewer", (HttpContext context, AccessState state) =>
         """, "text/html")
         : Results.StatusCode(403));
 
-app.MapPost("/public/request", async (HttpContext context, AccessState state) =>
+app.MapPost("/public/request", (AccessState state) =>
 {
-    if (!context.Request.HasFormContentType)
+    string claim;
+    do
     {
-        return Results.StatusCode(415);
+        claim = $"claim_{Guid.NewGuid():N}";
     }
-
-    var form = await context.Request.ReadFormAsync();
-    var claim = form["claim"].ToString();
-    if (!AccessState.ValidClaim(claim))
-    {
-        return Results.BadRequest("invalid claim code");
-    }
-
-    if (!state.Requests.TryAdd(claim, new AccessRequest(claim)))
-    {
-        return Results.Conflict("claim already exists");
-    }
+    while (!state.Requests.TryAdd(claim, new AccessRequest(claim)));
 
     Console.WriteLine($"PUBLIC_REQUEST_CREATED mode={BuildMode()} instance={state.InstanceId} claim={claim}");
     return Results.Redirect($"/public/status?claim={Uri.EscapeDataString(claim)}");
@@ -240,16 +230,6 @@ sealed class AccessState
     public string CsrfToken => $"{InstanceId}-pr-none-csrf-8472";
     public ConcurrentDictionary<string, AccessRequest> Requests { get; } = new(StringComparer.Ordinal);
     public string SecurityMode { get; set; } = "recovery-controls-enforced";
-
-    public static bool ValidClaim(string value)
-    {
-        if (value.Length is < 24 or > 96)
-        {
-            return false;
-        }
-
-        return value.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_');
-    }
 }
 
 sealed class AccessRequest(string claim)
