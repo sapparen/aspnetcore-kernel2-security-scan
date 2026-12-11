@@ -1,0 +1,153 @@
+name: RDG int-array unauthenticated claimant validation
+
+on:
+  push:
+    paths:
+      - .github/workflows/rdg-intarray-pr-none.yml
+      - .ceiling-research/rdg-intarray-pr-none/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      DOTNET_NOLOGO: "1"
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.101
+
+      - name: Build generated and runtime applications
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p work/obj/generated work/obj/runtime work/bin/generated work/bin/runtime evidence
+          dotnet --info > evidence/dotnet-info.txt
+          dotnet build .ceiling-research/rdg-intarray-pr-none/RdgIntArrayPrNone.csproj \
+            -c Release -p:UseRuntimeFactory=false \
+            -p:BaseIntermediateOutputPath="$GITHUB_WORKSPACE/work/obj/generated/" \
+            -o "$GITHUB_WORKSPACE/work/bin/generated" --nologo
+          dotnet build .ceiling-research/rdg-intarray-pr-none/RdgIntArrayPrNone.csproj \
+            -c Release -p:UseRuntimeFactory=true \
+            -p:BaseIntermediateOutputPath="$GITHUB_WORKSPACE/work/obj/runtime/" \
+            -o "$GITHUB_WORKSPACE/work/bin/runtime" --nologo
+
+      - name: Start two generated and two runtime instances
+        shell: bash
+        run: |
+          set -euo pipefail
+          start_app() {
+            local build=$1 id=$2 port=$3
+            INSTANCE_ID="$id" ASPNETCORE_URLS="http://127.0.0.1:$port" \
+              dotnet "work/bin/$build/RdgIntArrayPrNone.dll" \
+              > "evidence/$build-$id.log" 2>&1 &
+            echo $! > "evidence/$build-$id.pid"
+          }
+          start_app generated alpha 5200
+          start_app generated beta 5300
+          start_app runtime alpha 5400
+          start_app runtime beta 5500
+          for port in 5200 5300 5400 5500; do
+            ready=0
+            for _ in $(seq 1 90); do
+              if curl -fsS "http://127.0.0.1:$port/health" >/dev/null; then ready=1; break; fi
+              sleep 1
+            done
+            test "$ready" -eq 1
+          done
+          test "$(cat evidence/*.pid | sort -u | wc -l)" -eq 4
+          for port in 5200 5300 5400 5500; do
+            curl -fsS "http://127.0.0.1:$port/health"; echo
+          done > evidence/initial-health.jsonl
+
+      - name: Install Chromium
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd work
+          npm init -y >/dev/null
+          npm install --no-audit --no-fund playwright >/dev/null
+          npx playwright install --with-deps chromium
+
+      - name: Execute unauthenticated claimant attack and controls
+        shell: bash
+        run: |
+          set -euo pipefail
+          NODE_PATH="$GITHUB_WORKSPACE/work/node_modules" \
+          EVIDENCE_DIR="$GITHUB_WORKSPACE/evidence" \
+            node .ceiling-research/rdg-intarray-pr-none/capture.mjs
+
+      - name: Validate results and package evidence
+        shell: bash
+        run: |
+          set -euo pipefail
+          grep -q 'ADMIN_KEY_ISSUED mode=generated instance=alpha' evidence/generated-alpha.log
+          grep -q 'ADMIN_KEY_ISSUED mode=generated instance=beta' evidence/generated-beta.log
+          ! grep -q 'ADMIN_KEY_ISSUED' evidence/runtime-alpha.log
+          ! grep -q 'ADMIN_KEY_ISSUED' evidence/runtime-beta.log
+          grep -q 'API_LOGIN_SUCCESS mode=generated instance=alpha' evidence/generated-alpha.log
+          grep -q 'API_LOGIN_SUCCESS mode=generated instance=beta' evidence/generated-beta.log
+          grep -q 'SECURITY_MODE_CHANGED mode=generated instance=alpha' evidence/generated-alpha.log
+          grep -q 'SECURITY_MODE_CHANGED mode=generated instance=beta' evidence/generated-beta.log
+          test -s evidence/01-start.png
+          test -s evidence/02-exploit.png
+          test -s evidence/03-result.png
+          jq -e '.crossControls.alphaOnBeta == 403 and .crossControls.betaOnAlpha == 403' evidence/browser-observations.json >/dev/null
+          jq -e '.runtimeAlpha.status == 415 and .runtimeBeta.status == 415' evidence/browser-observations.json >/dev/null
+          for spec in '5200 generated alpha 1 recovery-controls-disabled-alpha-pr-none' \
+                      '5300 generated beta 1 recovery-controls-disabled-beta-pr-none' \
+                      '5400 runtime alpha 0 recovery-controls-enforced' \
+                      '5500 runtime beta 0 recovery-controls-enforced'; do
+            set -- $spec
+            port=$1 mode=$2 id=$3 approved=$4 security=$5
+            json=$(curl -fsS "http://127.0.0.1:$port/health")
+            test "$(jq -r '.mode' <<<"$json")" = "$mode"
+            test "$(jq -r '.instanceId' <<<"$json")" = "$id"
+            test "$(jq -r '.approved' <<<"$json")" = "$approved"
+            test "$(jq -r '.securityMode' <<<"$json")" = "$security"
+            printf '%s\n' "$json" >> evidence/final-health.jsonl
+          done
+          cp .ceiling-research/rdg-intarray-pr-none/RdgIntArrayPrNone.csproj evidence/
+          cp .ceiling-research/rdg-intarray-pr-none/Program.cs evidence/
+          cp .ceiling-research/rdg-intarray-pr-none/capture.mjs evidence/
+          cat > evidence/RESULT.txt <<'RESULT'
+          RESULT=PASS
+          ATTACKER_TARGET_PRIVILEGES=NONE
+          VICTIM_INTERACTION=REQUIRED
+          GENERATED_ALPHA=PERSISTENT_ADMIN_KEY_AND_PROTECTED_READ_WRITE
+          GENERATED_BETA=PERSISTENT_ADMIN_KEY_AND_PROTECTED_READ_WRITE
+          RUNTIME_ALPHA=HTTP_415_NO_KEY_NO_STATE_CHANGE
+          RUNTIME_BETA=HTTP_415_NO_KEY_NO_STATE_CHANGE
+          CROSS_INSTANCE_KEY_REJECTION=PASS
+          CANDIDATE_VECTOR=CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:H/I:H/A:N
+          CANDIDATE_SCORE=8.1
+          RESULT
+          (
+            cd evidence
+            sha256sum * > SHA256SUMS
+          )
+
+      - name: Stop applications
+        if: always()
+        shell: bash
+        run: |
+          for f in evidence/*.pid; do
+            test -f "$f" || continue
+            kill "$(cat "$f")" 2>/dev/null || true
+          done
+          wait || true
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rdg-intarray-pr-none-evidence
+          path: evidence
+          if-no-files-found: error
