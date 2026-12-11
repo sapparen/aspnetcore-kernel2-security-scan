@@ -232,7 +232,7 @@ async function validateInstance(browser, instance) {
       status: "R4_MULTI_INSTANCE_GATE_PASS",
       startedAt: new Date().toISOString(),
       target: {
-        sdk: execFileSync(dotnet, ["--version"], { encoding: "utf8" }).trim(),
+        sdk: execFileSync(dotnet, ["--version"], { encoding: "utf8", cwd: root }).trim(),
         framework: "Microsoft.AspNetCore.App 11.0.1",
         sourceTag: "v11.0.1",
         sourceCommit: "eaa350d1b3433cb72cdc1c80529274914e73374e",
