@@ -1,0 +1,106 @@
+name: SignalR anonymous stale-token R4 gate
+
+on:
+  push:
+    branches:
+      - research/signalr-anonymous-r4-20261211
+    paths:
+      - '.ceiling-research/signalr-anonymous-r4/**'
+      - '.github/workflows/signalr-anonymous-r4.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate-r4:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout research harness
+        uses: actions/checkout@v4
+
+      - name: Checkout pinned ASP.NET Core source
+        uses: actions/checkout@v4
+        with:
+          repository: dotnet/aspnetcore
+          ref: eaa350d1b3433cb72cdc1c80529274914e73374e
+          path: target
+          fetch-depth: 1
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Build exact SignalR browser bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd target/src/SignalR/clients/ts
+          npm ci --no-audit --no-fund
+          mkdir -p node_modules/@types/jasmine
+          printf '{"name":"@types/jasmine","version":"0.0.0-local","types":"index.d.ts"}\n' > node_modules/@types/jasmine/package.json
+          printf 'export {};\n' > node_modules/@types/jasmine/index.d.ts
+          cd signalr
+          npm run prebuild
+          grep -F "export const VERSION = '11.0.0-dev';" src/pkg-version.ts
+          npm run build:browser
+          test -s dist/browser/signalr.js
+
+      - name: Install Playwright Chromium from public registry
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/signalr-r4-node
+          cd /tmp/signalr-r4-node
+          printf '{"private":true}\n' > package.json
+          : > /tmp/signalr-r4-empty-npmrc
+          NPM_CONFIG_USERCONFIG=/tmp/signalr-r4-empty-npmrc \
+            npm install --registry=https://registry.npmjs.org/ --no-audit --no-fund playwright
+          ./node_modules/.bin/playwright install --with-deps chromium
+
+      - name: Run strict two-instance gate
+        shell: bash
+        env:
+          NODE_PATH: /tmp/signalr-r4-node/node_modules
+          SIGNALR_BUNDLE: ${{ github.workspace }}/target/src/SignalR/clients/ts/signalr/dist/browser/signalr.js
+          SIGNALR_EVIDENCE_DIR: ${{ github.workspace }}/.ceiling-research/signalr-anonymous-r4/evidence
+        run: |
+          set -euo pipefail
+          node .ceiling-research/signalr-anonymous-r4/r4-parent.cjs
+
+          cp "$SIGNALR_BUNDLE" .ceiling-research/signalr-anonymous-r4/evidence/pinned-signalr.js
+          git -C target rev-parse HEAD > .ceiling-research/signalr-anonymous-r4/evidence/source-commit.txt
+          sha256sum "$SIGNALR_BUNDLE" > .ceiling-research/signalr-anonymous-r4/evidence/signalr-bundle.sha256
+          printf 'WORKFLOW_RUN_ID=%s\nWORKFLOW_COMMIT=%s\n' \
+            "$GITHUB_RUN_ID" "$GITHUB_SHA" \
+            >> .ceiling-research/signalr-anonymous-r4/evidence/RESULT.txt
+
+          (
+            cd .ceiling-research/signalr-anonymous-r4/evidence
+            find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' \
+              | sort \
+              | xargs sha256sum \
+              > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+
+          (
+            cd .ceiling-research/signalr-anonymous-r4
+            sha256sum instance-server.cjs r4-parent.cjs > evidence/SOURCE_SHA256SUMS
+            sha256sum -c evidence/SOURCE_SHA256SUMS
+          )
+
+          cat .ceiling-research/signalr-anonymous-r4/evidence/RESULT.txt
+
+      - name: Upload hash-bound evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: signalr-anonymous-r4-evidence
+          path: |
+            .ceiling-research/signalr-anonymous-r4/evidence
+            .ceiling-research/signalr-anonymous-r4/instance-server.cjs
+            .ceiling-research/signalr-anonymous-r4/r4-parent.cjs
+          if-no-files-found: error
+          retention-days: 30
