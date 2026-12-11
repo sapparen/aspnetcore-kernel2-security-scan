@@ -26,9 +26,10 @@ jobs:
 
       - name: Execute native external-identity differential
         shell: bash
+        working-directory: /tmp
         run: |
-          chmod +x research/rdg-asparameters-prn-external-idp/validate.sh
-          research/rdg-asparameters-prn-external-idp/validate.sh
+          chmod +x "$GITHUB_WORKSPACE/research/rdg-asparameters-prn-external-idp/validate.sh"
+          "$GITHUB_WORKSPACE/research/rdg-asparameters-prn-external-idp/validate.sh"
 
       - name: Upload evidence
         if: always()
