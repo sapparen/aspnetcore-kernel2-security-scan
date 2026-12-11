@@ -28,16 +28,21 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p work/obj/generated work/obj/runtime work/bin/generated work/bin/runtime evidence
-          dotnet --info > evidence/dotnet-info.txt
-          dotnet build .ceiling-research/rdg-intarray-pr-none/RdgIntArrayPrNone.csproj \
-            -c Release -p:UseRuntimeFactory=false \
-            -p:BaseIntermediateOutputPath="$GITHUB_WORKSPACE/work/obj/generated/" \
-            -o "$GITHUB_WORKSPACE/work/bin/generated" --nologo
-          dotnet build .ceiling-research/rdg-intarray-pr-none/RdgIntArrayPrNone.csproj \
-            -c Release -p:UseRuntimeFactory=true \
-            -p:BaseIntermediateOutputPath="$GITHUB_WORKSPACE/work/obj/runtime/" \
-            -o "$GITHUB_WORKSPACE/work/bin/runtime" --nologo
+          mkdir -p /tmp/rdg-intarray-pr-none work/obj/generated work/obj/runtime work/bin/generated work/bin/runtime evidence
+          cp .ceiling-research/rdg-intarray-pr-none/RdgIntArrayPrNone.csproj /tmp/rdg-intarray-pr-none/
+          cp .ceiling-research/rdg-intarray-pr-none/Program.cs /tmp/rdg-intarray-pr-none/
+          (
+            cd /tmp/rdg-intarray-pr-none
+            dotnet --info > "$GITHUB_WORKSPACE/evidence/dotnet-info.txt"
+            dotnet build RdgIntArrayPrNone.csproj \
+              -c Release -p:UseRuntimeFactory=false \
+              -p:BaseIntermediateOutputPath="$GITHUB_WORKSPACE/work/obj/generated/" \
+              -o "$GITHUB_WORKSPACE/work/bin/generated" --nologo
+            dotnet build RdgIntArrayPrNone.csproj \
+              -c Release -p:UseRuntimeFactory=true \
+              -p:BaseIntermediateOutputPath="$GITHUB_WORKSPACE/work/obj/runtime/" \
+              -o "$GITHUB_WORKSPACE/work/bin/runtime" --nologo
+          )
 
       - name: Start two generated and two runtime instances
         shell: bash
