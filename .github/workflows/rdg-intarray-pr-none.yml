@@ -136,10 +136,6 @@ jobs:
           CANDIDATE_VECTOR=CVSS:3.1/AV:N/AC:L/PR:N/UI:R/S:U/C:H/I:H/A:N
           CANDIDATE_SCORE=8.1
           RESULT
-          (
-            cd evidence
-            sha256sum * > SHA256SUMS
-          )
 
       - name: Stop applications
         if: always()
@@ -150,6 +146,16 @@ jobs:
             kill "$(cat "$f")" 2>/dev/null || true
           done
           wait || true
+
+      - name: Finalize evidence manifest
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          (
+            cd evidence
+            find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\0' | sort -z | xargs -0 sha256sum > SHA256SUMS
+          )
 
       - name: Upload evidence
         if: always()
