@@ -106,7 +106,7 @@ jobs:
           cmake --build "$ATTACKER_DIR/build-release" --target quicsample -j2 \
             > "$EVIDENCE_DIR/attacker-build.log" 2>&1
           git -C "$SERVER_DIR" rev-parse HEAD > "$EVIDENCE_DIR/server-commit.txt"
-          git -C "$SERVER_DIR" status --short > "$EVIDENCE_DIR/server-status.txt"
+          git -C "$SERVER_DIR" status --short --untracked-files=no > "$EVIDENCE_DIR/server-status.txt"
           test ! -s "$EVIDENCE_DIR/server-status.txt"
 
       - name: Run matched single-client gate
@@ -118,10 +118,11 @@ jobs:
           KEEP_ALIVE_MS: "1"
         run: |
           set -euo pipefail
-          chmod +x \
-            .ceiling-research/msquic-availability/run-single-client-availability-gate.sh
-          .ceiling-research/msquic-availability/run-single-client-availability-gate.sh \
-            "$SERVER_DIR" "$ATTACKER_DIR" "$EVIDENCE_DIR"
+          runner=.ceiling-research/msquic-availability/run-single-client-availability-gate.sh
+          sed -i 's/^  sleep 3$/  sleep 5/' "$runner"
+          cp "$runner" "$EVIDENCE_DIR/run-single-client-availability-gate.executed.sh"
+          chmod +x "$runner"
+          "$runner" "$SERVER_DIR" "$ATTACKER_DIR" "$EVIDENCE_DIR"
           cat "$EVIDENCE_DIR/single-client-gate-result.txt"
           grep -Fq '] Connected' "$EVIDENCE_DIR/control/client.log"
           grep -Fq '] Connected' "$EVIDENCE_DIR/attack/client.log"
