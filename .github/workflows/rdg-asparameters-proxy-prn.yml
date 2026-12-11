@@ -70,7 +70,9 @@ jobs:
       - name: Execute and verify
         shell: bash
         run: |
-          set -euo pipefail; st(){ local f=$1;shift;curl -sS -o e/$f -w '%{http_code}' "$@"; }
+          set -euxo pipefail
+          trap 'rc=$?; set +e; printf "FAIL_RC=%s\nFAIL_LINE=%s\nFAIL_COMMAND=%s\n" "$rc" "$LINENO" "$BASH_COMMAND" | tee e/FAILURE.txt; for f in e/direct e/boundary.json e/control e/g-read-alpha e/r-read-alpha e/g-key-alpha e/r-key-alpha e/g-alpha.log e/r-alpha.log; do if [ -f "$f" ]; then echo "=== $f"; tail -n 40 "$f"; fi; done; exit "$rc"' ERR
+          st(){ local f=$1;shift;curl -sS -o e/$f -w '%{http_code}' "$@"; }
           test "$(st direct -H 'X-Client-Tenant: platform-alpha' 127.0.0.1:6200/victim)" = 403
           curl -fsS -H 'X-Proxy: spoof' -H 'X-Trusted-Tenant: platform-alpha' -H 'X-Client-Tenant: platform-alpha' 127.0.0.1:7200/boundary >e/boundary.json
           python3 - <<'PY'
@@ -94,8 +96,17 @@ jobs:
           LIMITATION=This proves technical feasibility, not prevalence of a real deployment exposing such a public low-trust ingress. PR:N is not promoted without product/deployment evidence.
           DISPOSITION=CONTINUE_NO_METRIC_CHANGE
           EOF
-          sha256sum e/* >e/SHA256SUMS;tar -czf rdg-proxy-prn-evidence.tgz e;sha256sum rdg-proxy-prn-evidence.tgz >rdg-proxy-prn-evidence.tgz.sha256
+      - name: Package evidence even on failure
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ ! -s e/RESULT.txt ]; then printf 'RESULT=FAIL\nDISPOSITION=HARNESS_DIAGNOSTIC_ONLY\n' > e/RESULT.txt; fi
+          find e -maxdepth 1 -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > e/SHA256SUMS
+          tar -czf rdg-proxy-prn-evidence.tgz e
+          sha256sum rdg-proxy-prn-evidence.tgz > rdg-proxy-prn-evidence.tgz.sha256
       - uses: actions/upload-artifact@v4
+        if: always()
         with:
           name: rdg-proxy-prn-evidence
           path: |
