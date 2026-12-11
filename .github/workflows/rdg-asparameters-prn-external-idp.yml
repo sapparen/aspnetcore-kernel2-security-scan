@@ -1,0 +1,40 @@
+name: RDG AsParameters PRN external IdP final validation
+
+on:
+  push:
+    paths:
+      - research/rdg-asparameters-prn-external-idp/**
+      - .github/workflows/rdg-asparameters-prn-external-idp.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    env:
+      DOTNET_NOLOGO: "1"
+      DOTNET_CLI_TELEMETRY_OPTOUT: "1"
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.101
+
+      - name: Execute native external-identity differential
+        shell: bash
+        run: |
+          chmod +x research/rdg-asparameters-prn-external-idp/validate.sh
+          research/rdg-asparameters-prn-external-idp/validate.sh
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rdg-asparameters-prn-external-idp-final-evidence
+          path: evidence-prn-external-idp/
+          if-no-files-found: error
+          retention-days: 7
