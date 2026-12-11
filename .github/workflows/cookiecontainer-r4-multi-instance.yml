@@ -113,5 +113,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: cookiecontainer-r4-${{ matrix.tfm }}
-          path: research/cookiecontainer-r4-multi-instance/artifacts/${{ matrix.tfm }}
+          path: |
+            research/cookiecontainer-r4-multi-instance/artifacts/${{ matrix.tfm }}
+            research/cookiecontainer-r4-multi-instance/Program.cs
+            research/cookiecontainer-r4-multi-instance/CookieContainerR4MultiInstance.csproj
+            research/cookiecontainer-r4-multi-instance/global.json
           if-no-files-found: error
