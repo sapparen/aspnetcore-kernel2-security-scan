@@ -1,0 +1,72 @@
+name: Razor unquoted attribute R4 gate
+
+on:
+  push:
+    branches:
+      - research/razor-unquoted-r4-20261211
+    paths:
+      - '.ceiling-research/razor-unquoted-r4/**'
+      - '.github/workflows/razor-unquoted-r4.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate-r4:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install .NET 11.0.101
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.101
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Playwright Chromium
+        run: |
+          npm init -y >/dev/null 2>&1
+          npm install --no-audit --no-fund playwright
+          npx playwright install --with-deps chromium
+
+      - name: Build isolated Razor application
+        run: |
+          dotnet --info
+          dotnet build .ceiling-research/razor-unquoted-r4/razor-unquoted-r4.csproj -c Release --nologo
+
+      - name: Run two-instance validation
+        env:
+          R4_EVIDENCE_DIR: ${{ github.workspace }}/.ceiling-research/razor-unquoted-r4/evidence
+        run: |
+          node .ceiling-research/razor-unquoted-r4/capture-r4.cjs
+          printf 'WORKFLOW_RUN_ID=%s\nWORKFLOW_COMMIT=%s\n' \
+            "${GITHUB_RUN_ID}" "${GITHUB_SHA}" \
+            >> .ceiling-research/razor-unquoted-r4/evidence/RESULT.txt
+          sha256sum .ceiling-research/razor-unquoted-r4/capture-r4.cjs \
+            .ceiling-research/razor-unquoted-r4/Program.cs \
+            .ceiling-research/razor-unquoted-r4/Pages/Notes.cshtml \
+            .ceiling-research/razor-unquoted-r4/Pages/Notes.cshtml.cs \
+            .ceiling-research/razor-unquoted-r4/razor-unquoted-r4.csproj \
+            > .ceiling-research/razor-unquoted-r4/evidence/SOURCE_SHA256SUMS
+          cat .ceiling-research/razor-unquoted-r4/evidence/RESULT.txt
+
+      - name: Upload evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: razor-unquoted-r4-evidence
+          path: |
+            .ceiling-research/razor-unquoted-r4/evidence
+            .ceiling-research/razor-unquoted-r4/capture-r4.cjs
+            .ceiling-research/razor-unquoted-r4/Program.cs
+            .ceiling-research/razor-unquoted-r4/Models
+            .ceiling-research/razor-unquoted-r4/Pages
+            .ceiling-research/razor-unquoted-r4/razor-unquoted-r4.csproj
+          if-no-files-found: error
+          retention-days: 30
