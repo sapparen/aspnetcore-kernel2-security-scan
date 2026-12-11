@@ -25,20 +25,24 @@ jobs:
         with:
           dotnet-version: 11.0.101
 
-      - name: Verify target runtime
+      - name: Verify target runtime outside repository SDK pin
         shell: bash
         run: |
           set -euo pipefail
+          cd /tmp
           dotnet --version | tee /tmp/dotnet-version.txt
           test "$(dotnet --version)" = "11.0.101"
           dotnet --list-runtimes | tee /tmp/dotnet-runtimes.txt
           grep -q '^Microsoft.AspNetCore.App 11\.0\.1 ' /tmp/dotnet-runtimes.txt
 
-      - name: Build reflected Razor fixture
+      - name: Stage and build reflected Razor fixture
         shell: bash
         run: |
           set -euo pipefail
-          cd .ceiling-research/razor-unquoted-prn
+          rm -rf /tmp/razor-prn-app
+          cp -a .ceiling-research/razor-unquoted-prn /tmp/razor-prn-app
+          rm -rf /tmp/razor-prn-app/evidence /tmp/razor-prn-app/bin /tmp/razor-prn-app/obj
+          cd /tmp/razor-prn-app
           dotnet restore RazorReflectedPrn.csproj
           dotnet build RazorReflectedPrn.csproj -c Release --no-restore --nologo
 
@@ -60,15 +64,21 @@ jobs:
           PRN_EVIDENCE_DIR: ${{ github.workspace }}/.ceiling-research/razor-unquoted-prn/evidence
         run: |
           set -euo pipefail
-          cd .ceiling-research/razor-unquoted-prn
-          node capture-prn.cjs
-          printf 'WORKFLOW_RUN_ID=%s\nWORKFLOW_COMMIT=%s\n' "$GITHUB_RUN_ID" "$GITHUB_SHA" >> evidence/RESULT.txt
-          cp /tmp/dotnet-version.txt evidence/dotnet-version.txt
-          cp /tmp/dotnet-runtimes.txt evidence/dotnet-runtimes.txt
-          git rev-parse HEAD > evidence/research-commit.txt
-          sha256sum RazorReflectedPrn.csproj Program.cs Pages/*.cshtml Pages/*.cs capture-prn.cjs README.md > evidence/SOURCE_SHA256SUMS
-          sha256sum -c evidence/SOURCE_SHA256SUMS
-          (cd evidence && find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' | sort | xargs sha256sum > SHA256SUMS && sha256sum -c SHA256SUMS)
+          node /tmp/razor-prn-app/capture-prn.cjs
+          printf 'WORKFLOW_RUN_ID=%s\nWORKFLOW_COMMIT=%s\n' "$GITHUB_RUN_ID" "$GITHUB_SHA" >> .ceiling-research/razor-unquoted-prn/evidence/RESULT.txt
+          cp /tmp/dotnet-version.txt .ceiling-research/razor-unquoted-prn/evidence/dotnet-version.txt
+          cp /tmp/dotnet-runtimes.txt .ceiling-research/razor-unquoted-prn/evidence/dotnet-runtimes.txt
+          git rev-parse HEAD > .ceiling-research/razor-unquoted-prn/evidence/research-commit.txt
+          (
+            cd .ceiling-research/razor-unquoted-prn
+            sha256sum RazorReflectedPrn.csproj Program.cs Pages/*.cshtml Pages/*.cs capture-prn.cjs README.md > evidence/SOURCE_SHA256SUMS
+            sha256sum -c evidence/SOURCE_SHA256SUMS
+          )
+          (
+            cd .ceiling-research/razor-unquoted-prn/evidence
+            find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' | sort | xargs sha256sum > SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
 
       - name: Upload hash-bound evidence
         uses: actions/upload-artifact@v4
