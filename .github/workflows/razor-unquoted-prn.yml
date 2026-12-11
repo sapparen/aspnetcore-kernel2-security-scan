@@ -1,0 +1,86 @@
+name: Razor reflected unquoted attribute PRN validation
+
+on:
+  push:
+    branches:
+      - research/razor-unquoted-prn-reflected-20261211
+    paths:
+      - '.ceiling-research/razor-unquoted-prn/**'
+      - '.github/workflows/razor-unquoted-prn.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout research harness
+        uses: actions/checkout@v4
+
+      - name: Install exact .NET SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 11.0.101
+
+      - name: Verify target runtime
+        shell: bash
+        run: |
+          set -euo pipefail
+          dotnet --version | tee /tmp/dotnet-version.txt
+          test "$(dotnet --version)" = "11.0.101"
+          dotnet --list-runtimes | tee /tmp/dotnet-runtimes.txt
+          grep -q '^Microsoft.AspNetCore.App 11\.0\.1 ' /tmp/dotnet-runtimes.txt
+
+      - name: Build reflected Razor fixture
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd .ceiling-research/razor-unquoted-prn
+          dotnet restore RazorReflectedPrn.csproj
+          dotnet build RazorReflectedPrn.csproj -c Release --no-restore --nologo
+
+      - name: Install Playwright Chromium
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/razor-prn-node
+          cd /tmp/razor-prn-node
+          printf '{"private":true}\n' > package.json
+          : > /tmp/razor-prn-empty-npmrc
+          NPM_CONFIG_USERCONFIG=/tmp/razor-prn-empty-npmrc npm install --registry=https://registry.npmjs.org/ --no-audit --no-fund playwright
+          ./node_modules/.bin/playwright install --with-deps chromium
+
+      - name: Run anonymous reflected multi-instance gate
+        shell: bash
+        env:
+          NODE_PATH: /tmp/razor-prn-node/node_modules
+          PRN_EVIDENCE_DIR: ${{ github.workspace }}/.ceiling-research/razor-unquoted-prn/evidence
+        run: |
+          set -euo pipefail
+          cd .ceiling-research/razor-unquoted-prn
+          node capture-prn.cjs
+          printf 'WORKFLOW_RUN_ID=%s\nWORKFLOW_COMMIT=%s\n' "$GITHUB_RUN_ID" "$GITHUB_SHA" >> evidence/RESULT.txt
+          cp /tmp/dotnet-version.txt evidence/dotnet-version.txt
+          cp /tmp/dotnet-runtimes.txt evidence/dotnet-runtimes.txt
+          git rev-parse HEAD > evidence/research-commit.txt
+          sha256sum RazorReflectedPrn.csproj Program.cs Pages/*.cshtml Pages/*.cs capture-prn.cjs README.md > evidence/SOURCE_SHA256SUMS
+          sha256sum -c evidence/SOURCE_SHA256SUMS
+          (cd evidence && find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' | sort | xargs sha256sum > SHA256SUMS && sha256sum -c SHA256SUMS)
+
+      - name: Upload hash-bound evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: razor-unquoted-prn-reflected-evidence
+          path: |
+            .ceiling-research/razor-unquoted-prn/evidence
+            .ceiling-research/razor-unquoted-prn/RazorReflectedPrn.csproj
+            .ceiling-research/razor-unquoted-prn/Program.cs
+            .ceiling-research/razor-unquoted-prn/Pages
+            .ceiling-research/razor-unquoted-prn/capture-prn.cjs
+            .ceiling-research/razor-unquoted-prn/README.md
+            .github/workflows/razor-unquoted-prn.yml
+          if-no-files-found: error
+          retention-days: 30
