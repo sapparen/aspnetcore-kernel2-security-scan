@@ -30,11 +30,15 @@ jobs:
         with:
           node-version: 22
 
-      - name: Install Playwright Chromium
+      - name: Install Playwright Chromium from public registry
         run: |
-          npm init -y >/dev/null 2>&1
-          npm install --no-audit --no-fund playwright
-          npx playwright install --with-deps chromium
+          mkdir -p /tmp/razor-r4-node
+          cd /tmp/razor-r4-node
+          printf '{"private":true}\n' > package.json
+          : > /tmp/razor-r4-empty-npmrc
+          NPM_CONFIG_USERCONFIG=/tmp/razor-r4-empty-npmrc \
+            npm install --registry=https://registry.npmjs.org/ --no-audit --no-fund playwright
+          ./node_modules/.bin/playwright install --with-deps chromium
 
       - name: Build isolated Razor application
         run: |
@@ -43,6 +47,7 @@ jobs:
 
       - name: Run two-instance validation
         env:
+          NODE_PATH: /tmp/razor-r4-node/node_modules
           R4_EVIDENCE_DIR: ${{ github.workspace }}/.ceiling-research/razor-unquoted-r4/evidence
         run: |
           node .ceiling-research/razor-unquoted-r4/capture-r4.cjs
