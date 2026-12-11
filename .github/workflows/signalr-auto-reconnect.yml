@@ -1,0 +1,81 @@
+name: SignalR full-bundle automatic reconnect stale-token validation
+
+on:
+  push:
+    branches:
+      - research/signalr-auto-reconnect-20261211
+    paths:
+      - '.ceiling-research/signalr-auto-reconnect/**'
+      - '.github/workflows/signalr-auto-reconnect.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - name: Checkout research harness
+        uses: actions/checkout@v4
+      - name: Checkout pinned ASP.NET Core source
+        uses: actions/checkout@v4
+        with:
+          repository: dotnet/aspnetcore
+          ref: eaa350d1b3433cb72cdc1c80529274914e73374e
+          path: target
+          fetch-depth: 1
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build exact SignalR browser bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd target/src/SignalR/clients/ts
+          npm ci --no-audit --no-fund
+          mkdir -p node_modules/@types/jasmine
+          printf '{"name":"@types/jasmine","version":"0.0.0-local","types":"index.d.ts"}\n' > node_modules/@types/jasmine/package.json
+          printf 'export {};\n' > node_modules/@types/jasmine/index.d.ts
+          cd signalr
+          npm run prebuild
+          grep -F "export const VERSION = '11.0.0-dev';" src/pkg-version.ts
+          npm run build:browser
+          test -s dist/browser/signalr.js
+      - name: Install Playwright Chromium
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/signalr-auto-node
+          cd /tmp/signalr-auto-node
+          printf '{"private":true}\n' > package.json
+          : > /tmp/signalr-auto-empty-npmrc
+          NPM_CONFIG_USERCONFIG=/tmp/signalr-auto-empty-npmrc npm install --registry=https://registry.npmjs.org/ --no-audit --no-fund playwright
+          ./node_modules/.bin/playwright install --with-deps chromium
+      - name: Run exact full-bundle automatic reconnect validation
+        shell: bash
+        env:
+          NODE_PATH: /tmp/signalr-auto-node/node_modules
+          SIGNALR_BUNDLE: ${{ github.workspace }}/target/src/SignalR/clients/ts/signalr/dist/browser/signalr.js
+          SIGNALR_EVIDENCE_DIR: ${{ github.workspace }}/.ceiling-research/signalr-auto-reconnect/evidence
+        run: |
+          set -euo pipefail
+          node .ceiling-research/signalr-auto-reconnect/run.cjs
+          cp "$SIGNALR_BUNDLE" .ceiling-research/signalr-auto-reconnect/evidence/pinned-signalr.js
+          git -C target rev-parse HEAD > .ceiling-research/signalr-auto-reconnect/evidence/source-commit.txt
+          sha256sum "$SIGNALR_BUNDLE" > .ceiling-research/signalr-auto-reconnect/evidence/signalr-bundle.sha256
+          printf 'WORKFLOW_RUN_ID=%s\nWORKFLOW_COMMIT=%s\n' "$GITHUB_RUN_ID" "$GITHUB_SHA" >> .ceiling-research/signalr-auto-reconnect/evidence/RESULT.txt
+          (cd .ceiling-research/signalr-auto-reconnect && sha256sum run.cjs ../signalr-anonymous-r4/instance-server.cjs > evidence/SOURCE_SHA256SUMS && sha256sum -c evidence/SOURCE_SHA256SUMS)
+          (cd .ceiling-research/signalr-auto-reconnect/evidence && find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' | sort | xargs sha256sum > SHA256SUMS && sha256sum -c SHA256SUMS)
+      - name: Upload hash-bound evidence
+        uses: actions/upload-artifact@v4
+        with:
+          name: signalr-auto-reconnect-evidence
+          path: |
+            .ceiling-research/signalr-auto-reconnect/evidence
+            .ceiling-research/signalr-auto-reconnect/run.cjs
+            .ceiling-research/signalr-anonymous-r4/instance-server.cjs
+          if-no-files-found: error
+          retention-days: 30
