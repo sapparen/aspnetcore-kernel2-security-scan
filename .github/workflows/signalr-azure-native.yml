@@ -68,10 +68,27 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          cd /tmp
-          dotnet --info
-          dotnet build "$GITHUB_WORKSPACE/azure-signalr/src/Microsoft.Azure.SignalR.Emulator/Microsoft.Azure.SignalR.Emulator.csproj" -c Release
-          dotnet build "$GITHUB_WORKSPACE/.ceiling-research/signalr-azure-native/server/SignalRAzureNative.csproj" -c Release
+          TEMP_ROOT=/tmp/signalr-azure-native-root
+          rm -rf "$TEMP_ROOT"
+          mkdir -p "$TEMP_ROOT/.ceiling-research/signalr-azure-native"
+          cp -a "$GITHUB_WORKSPACE/azure-signalr" "$TEMP_ROOT/azure-signalr"
+          cp -a "$GITHUB_WORKSPACE/.ceiling-research/signalr-azure-native/server" "$TEMP_ROOT/.ceiling-research/signalr-azure-native/server"
+          cat > "$TEMP_ROOT/global.json" <<'JSON'
+          {
+            "sdk": {
+              "version": "8.0.428",
+              "rollForward": "latestPatch",
+              "allowPrerelease": false
+            }
+          }
+          JSON
+          cd "$TEMP_ROOT"
+          dotnet --version
+          test "$(dotnet --version)" = "8.0.428"
+          dotnet build azure-signalr/src/Microsoft.Azure.SignalR.Emulator/Microsoft.Azure.SignalR.Emulator.csproj -c Release
+          dotnet build .ceiling-research/signalr-azure-native/server/SignalRAzureNative.csproj -c Release
+          cmp "$GITHUB_WORKSPACE/.ceiling-research/signalr-azure-native/server/Program.cs" "$TEMP_ROOT/.ceiling-research/signalr-azure-native/server/Program.cs"
+          cmp "$GITHUB_WORKSPACE/.ceiling-research/signalr-azure-native/server/SignalRAzureNative.csproj" "$TEMP_ROOT/.ceiling-research/signalr-azure-native/server/SignalRAzureNative.csproj"
       - name: Run native first-party discriminator
         shell: bash
         env:
@@ -81,33 +98,42 @@ jobs:
           APP_URL: http://127.0.0.1:5055
         run: |
           set -euo pipefail
+          TEMP_ROOT=/tmp/signalr-azure-native-root
+          EMULATOR_DLL="$TEMP_ROOT/azure-signalr/src/Microsoft.Azure.SignalR.Emulator/bin/Release/net8.0/Microsoft.Azure.SignalR.Emulator.dll"
+          SERVER_DLL="$TEMP_ROOT/.ceiling-research/signalr-azure-native/server/bin/Release/net8.0/SignalRAzureNative.dll"
+          test -s "$EMULATOR_DLL"
+          test -s "$SERVER_DLL"
           mkdir -p "$SIGNALR_EVIDENCE_DIR"
           cleanup() {
             kill "${APP_PID:-}" "${EMU_PID:-}" 2>/dev/null || true
           }
           trap cleanup EXIT
-          dotnet azure-signalr/src/Microsoft.Azure.SignalR.Emulator/bin/Release/net8.0/Microsoft.Azure.SignalR.Emulator.dll start -i 127.0.0.1 -p 8888 > "$SIGNALR_EVIDENCE_DIR/emulator.log" 2>&1 &
+          dotnet "$EMULATOR_DLL" start -i 127.0.0.1 -p 8888 > "$SIGNALR_EVIDENCE_DIR/emulator.log" 2>&1 &
           EMU_PID=$!
-          ASPNETCORE_URLS=http://127.0.0.1:5055 SIGNALR_BUNDLE="$SIGNALR_BUNDLE" dotnet .ceiling-research/signalr-azure-native/server/bin/Release/net8.0/SignalRAzureNative.dll > "$SIGNALR_EVIDENCE_DIR/server.log" 2>&1 &
+          ASPNETCORE_URLS=http://127.0.0.1:5055 SIGNALR_BUNDLE="$SIGNALR_BUNDLE" dotnet "$SERVER_DLL" > "$SIGNALR_EVIDENCE_DIR/server.log" 2>&1 &
           APP_PID=$!
           for i in $(seq 1 180); do
-            if curl -fsS http://127.0.0.1:5055/health >/dev/null 2>&1 && grep -q 'Azure SignalR Emulator was successfully started' "$SIGNALR_EVIDENCE_DIR/emulator.log"; then
+            if curl -fsS http://127.0.0.1:5055/health >/dev/null 2>&1 && curl -sS --max-time 2 -o /dev/null 'http://127.0.0.1:8888/client/negotiate?hub=native-public'; then
               break
             fi
             sleep 1
           done
+          kill -0 "$APP_PID"
+          kill -0 "$EMU_PID"
           curl -fsS http://127.0.0.1:5055/health
-          grep -F 'Azure SignalR Emulator was successfully started' "$SIGNALR_EVIDENCE_DIR/emulator.log"
+          curl -sS --max-time 2 -o /dev/null 'http://127.0.0.1:8888/client/negotiate?hub=native-public'
           node .ceiling-research/signalr-azure-native/run.cjs
           git -C target rev-parse HEAD > "$SIGNALR_EVIDENCE_DIR/aspnetcore-source-commit.txt"
           git -C azure-signalr rev-parse HEAD > "$SIGNALR_EVIDENCE_DIR/azure-signalr-source-commit.txt"
-          dotnet --info > "$SIGNALR_EVIDENCE_DIR/dotnet-info.txt"
+          (cd "$TEMP_ROOT" && dotnet --info) > "$SIGNALR_EVIDENCE_DIR/dotnet-info.txt"
           node --version > "$SIGNALR_EVIDENCE_DIR/node-version.txt"
           sha256sum "$SIGNALR_BUNDLE" > "$SIGNALR_EVIDENCE_DIR/signalr-bundle.sha256"
+          cp "$TEMP_ROOT/global.json" "$SIGNALR_EVIDENCE_DIR/build-global.json"
           printf 'WORKFLOW_RUN_ID=%s\nWORKFLOW_COMMIT=%s\n' "$GITHUB_RUN_ID" "$GITHUB_SHA" >> "$SIGNALR_EVIDENCE_DIR/RESULT.txt"
           (cd .ceiling-research/signalr-azure-native && sha256sum run.cjs server/Program.cs server/SignalRAzureNative.csproj > evidence/SOURCE_SHA256SUMS && sha256sum -c evidence/SOURCE_SHA256SUMS)
           (cd .ceiling-research/signalr-azure-native/evidence && find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' | sort | xargs sha256sum > SHA256SUMS && sha256sum -c SHA256SUMS)
       - name: Upload hash-bound evidence
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: signalr-azure-native-evidence
@@ -116,5 +142,6 @@ jobs:
             .ceiling-research/signalr-azure-native/run.cjs
             .ceiling-research/signalr-azure-native/server/Program.cs
             .ceiling-research/signalr-azure-native/server/SignalRAzureNative.csproj
+            .github/workflows/signalr-azure-native.yml
           if-no-files-found: error
           retention-days: 30
