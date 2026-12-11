@@ -1,0 +1,50 @@
+name: SignalR export pinned browser bundle
+
+on:
+  push:
+    paths:
+      - .github/workflows/signalr-export-pinned-bundle-v1.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  export:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: dotnet/aspnetcore
+          ref: eaa350d1b3433cb72cdc1c80529274914e73374e
+          path: target
+          fetch-depth: 1
+
+      - name: Build exact browser bundle
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd target/src/SignalR/clients/ts
+          npm ci --no-audit --no-fund
+          mkdir -p node_modules/@types/jasmine
+          printf '{"name":"@types/jasmine","version":"0.0.0-local","types":"index.d.ts"}\n' > node_modules/@types/jasmine/package.json
+          printf 'export {};\n' > node_modules/@types/jasmine/index.d.ts
+          cd signalr
+          npm run prebuild
+          grep -F "export const VERSION = '11.0.0-dev';" src/pkg-version.ts
+          npm run build:browser
+          test -s dist/browser/signalr.js
+          mkdir -p "$GITHUB_WORKSPACE/evidence"
+          cp dist/browser/signalr.js "$GITHUB_WORKSPACE/evidence/signalr.js"
+          cp src/pkg-version.ts "$GITHUB_WORKSPACE/evidence/pkg-version.ts"
+          git -C "$GITHUB_WORKSPACE/target" rev-parse HEAD > "$GITHUB_WORKSPACE/evidence/source-commit.txt"
+          (cd "$GITHUB_WORKSPACE/evidence" && sha256sum signalr.js pkg-version.ts source-commit.txt > SHA256SUMS)
+
+      - name: Upload exact bundle
+        uses: actions/upload-artifact@v4
+        with:
+          name: signalr-pinned-browser-bundle-v1
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 2
