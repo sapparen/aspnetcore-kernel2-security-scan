@@ -29,13 +29,15 @@ jobs:
 
       - name: Build exact target
         shell: bash
+        working-directory: research/cookiecontainer-r4-multi-instance
         run: |
           set -euo pipefail
-          dotnet build research/cookiecontainer-r4-multi-instance/CookieContainerR4MultiInstance.csproj \
+          dotnet build CookieContainerR4MultiInstance.csproj \
             -c Release -f "${{ matrix.tfm }}" --nologo
 
       - name: Run two isolated processes concurrently
         shell: bash
+        working-directory: research/cookiecontainer-r4-multi-instance
         run: |
           set -euo pipefail
           out="artifacts/${{ matrix.tfm }}"
@@ -43,13 +45,13 @@ jobs:
 
           set +e
           dotnet run --no-build \
-            --project research/cookiecontainer-r4-multi-instance/CookieContainerR4MultiInstance.csproj \
+            --project CookieContainerR4MultiInstance.csproj \
             -c Release -f "${{ matrix.tfm }}" -- alpha 47101 47102 \
             >"$out/alpha.log" 2>&1 &
           alpha_shell_pid=$!
 
           dotnet run --no-build \
-            --project research/cookiecontainer-r4-multi-instance/CookieContainerR4MultiInstance.csproj \
+            --project CookieContainerR4MultiInstance.csproj \
             -c Release -f "${{ matrix.tfm }}" -- beta 47201 47202 \
             >"$out/beta.log" 2>&1 &
           beta_shell_pid=$!
@@ -102,8 +104,8 @@ jobs:
           } | tee -a "$out/aggregate.txt"
 
           sha256sum \
-            research/cookiecontainer-r4-multi-instance/CookieContainerR4MultiInstance.csproj \
-            research/cookiecontainer-r4-multi-instance/Program.cs \
+            CookieContainerR4MultiInstance.csproj \
+            Program.cs global.json \
             "$out/alpha.log" "$out/beta.log" "$out/aggregate.txt" \
             >"$out/SHA256SUMS"
 
@@ -111,5 +113,5 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: cookiecontainer-r4-${{ matrix.tfm }}
-          path: artifacts/${{ matrix.tfm }}
+          path: research/cookiecontainer-r4-multi-instance/artifacts/${{ matrix.tfm }}
           if-no-files-found: error
