@@ -22,9 +22,11 @@ if (!File.Exists(signalRBundlePath))
     throw new FileNotFoundException("Pinned SignalR bundle was not found.", signalRBundlePath);
 }
 
+#pragma warning disable CS0618
 using var serviceManager = new ServiceManagerBuilder()
     .WithOptions(options => options.ConnectionString = ConnectionString)
-    .BuildServiceManager();
+    .Build();
+#pragma warning restore CS0618
 
 app.MapGet("/", () => Results.Text("<!doctype html><meta charset=\"utf-8\"><title>SignalR Azure native discriminator</title><body>ready</body>", "text/html"));
 app.MapGet("/signalr.js", () => Results.File(signalRBundlePath, "application/javascript"));
@@ -71,7 +73,7 @@ static IResult HandleNegotiate(
     string hubName,
     bool requireSession,
     ConcurrentQueue<NegotiateRecord> records,
-    ServiceManager serviceManager)
+    IServiceManager serviceManager)
 {
     var sessionUser = context.Request.Cookies.TryGetValue("native_session", out var cookieUser)
         ? cookieUser
