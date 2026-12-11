@@ -68,7 +68,7 @@ jobs:
           SIGNALR_EVIDENCE_DIR: ${{ github.workspace }}/.ceiling-research/signalr-anonymous-r4/evidence
         run: |
           set -euo pipefail
-          node .ceiling-research/signalr-anonymous-r4/r4-parent.cjs
+          node .ceiling-research/signalr-anonymous-r4/r4-launcher.cjs
 
           cp "$SIGNALR_BUNDLE" .ceiling-research/signalr-anonymous-r4/evidence/pinned-signalr.js
           git -C target rev-parse HEAD > .ceiling-research/signalr-anonymous-r4/evidence/source-commit.txt
@@ -78,18 +78,23 @@ jobs:
             >> .ceiling-research/signalr-anonymous-r4/evidence/RESULT.txt
 
           (
+            cd .ceiling-research/signalr-anonymous-r4
+            sha256sum \
+              instance-server.cjs \
+              r4-parent.cjs \
+              r4-launcher.cjs \
+              r4-parent-runtime.cjs \
+              > evidence/SOURCE_SHA256SUMS
+            sha256sum -c evidence/SOURCE_SHA256SUMS
+          )
+
+          (
             cd .ceiling-research/signalr-anonymous-r4/evidence
             find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' \
               | sort \
               | xargs sha256sum \
               > SHA256SUMS
             sha256sum -c SHA256SUMS
-          )
-
-          (
-            cd .ceiling-research/signalr-anonymous-r4
-            sha256sum instance-server.cjs r4-parent.cjs > evidence/SOURCE_SHA256SUMS
-            sha256sum -c evidence/SOURCE_SHA256SUMS
           )
 
           cat .ceiling-research/signalr-anonymous-r4/evidence/RESULT.txt
@@ -102,5 +107,7 @@ jobs:
             .ceiling-research/signalr-anonymous-r4/evidence
             .ceiling-research/signalr-anonymous-r4/instance-server.cjs
             .ceiling-research/signalr-anonymous-r4/r4-parent.cjs
+            .ceiling-research/signalr-anonymous-r4/r4-launcher.cjs
+            .ceiling-research/signalr-anonymous-r4/r4-parent-runtime.cjs
           if-no-files-found: error
           retention-days: 30
