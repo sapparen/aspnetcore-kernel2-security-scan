@@ -85,9 +85,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          NODE_PATH="$GITHUB_WORKSPACE/work/node_modules" \
-          EVIDENCE_DIR="$GITHUB_WORKSPACE/evidence" \
-            node .ceiling-research/rdg-intarray-pr-none/capture.mjs
+          cp .ceiling-research/rdg-intarray-pr-none/capture.mjs work/capture.mjs
+          (
+            cd work
+            EVIDENCE_DIR="$GITHUB_WORKSPACE/evidence" node capture.mjs
+          )
 
       - name: Validate results and package evidence
         shell: bash
