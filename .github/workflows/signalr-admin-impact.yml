@@ -73,7 +73,16 @@ jobs:
               await page.evaluate(() => window.appReady);"""
           if old not in text:
               raise SystemExit('diagnostic insertion point not found')
-          path.write_text(text.replace(old, new, 1))
+          text = text.replace(old, new, 1)
+          for before, after in [
+              ('oldHub.onreconnecting', 'window.oldHub.onreconnecting'),
+              ('oldHub.onreconnected', 'window.oldHub.onreconnected'),
+              ('oldHub.onclose', 'window.oldHub.onclose'),
+              ('oldHub.connection', 'window.oldHub.connection'),
+              ('await oldHub.invoke', 'await window.oldHub.invoke'),
+          ]:
+              text = text.replace(before, after)
+          path.write_text(text)
           PY
           set +e
           node .ceiling-research/signalr-admin-impact/run.cjs
