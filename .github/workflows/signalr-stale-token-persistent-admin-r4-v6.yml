@@ -1,0 +1,103 @@
+name: SignalR stale-token persistent-admin R4 validation v6
+
+on:
+  push:
+    paths:
+      - .github/workflows/signalr-stale-token-persistent-admin-r4-v6.yml
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: dotnet/aspnetcore
+          ref: eaa350d1b3433cb72cdc1c80529274914e73374e
+          path: target
+          fetch-depth: 1
+
+      - name: Build pinned SignalR browser bundle with repository version step
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd target/src/SignalR/clients/ts
+          npm ci --no-audit --no-fund
+          mkdir -p node_modules/@types/jasmine
+          printf '{"name":"@types/jasmine","version":"0.0.0-local","types":"index.d.ts"}\n' > node_modules/@types/jasmine/package.json
+          printf 'export {};\n' > node_modules/@types/jasmine/index.d.ts
+          cd signalr
+          npm run build-version
+          test -s src/pkg-version.ts
+          npm run build:browser
+          test -s dist/browser/signalr.js
+          sha256sum dist/browser/signalr.js > "$GITHUB_WORKSPACE/signalr-bundle.sha256"
+
+      - name: Recreate unchanged harness
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p work evidence
+          npm --prefix work init -y >/dev/null
+          npm --prefix work install --no-audit --no-fund playwright >/dev/null
+          npx --prefix work playwright install --with-deps chromium
+          curl -fsSL 'https://raw.githubusercontent.com/sapparen/aspnetcore-kernel2-security-scan/main/.github/workflows/signalr-stale-token-persistent-admin-r4.yml' -o /tmp/v1.yml
+          python3 - <<'PY'
+          import pathlib,re,textwrap
+          text=pathlib.Path('/tmp/v1.yml').read_text()
+          def extract(name):
+              m=re.search(rf"          cat > {re.escape(name)} <<'EOF'\n(.*?)\n          EOF",text,re.S)
+              if not m: raise SystemExit(f'missing {name}')
+              return textwrap.dedent(m.group(1))+'\n'
+          pathlib.Path('work/server.cjs').write_text(extract('server.cjs').replace("path.join(__dirname,'node_modules/@microsoft/signalr/dist/browser/signalr.js')","process.env.SIGNALR_BUNDLE"))
+          pathlib.Path('work/capture.cjs').write_text(extract('capture.cjs'))
+          PY
+          cp signalr-bundle.sha256 evidence/
+          git -C target rev-parse HEAD > evidence/source-commit.txt
+
+      - name: Start services and execute browser chain
+        shell: bash
+        run: |
+          set -euo pipefail
+          BUNDLE="$GITHUB_WORKSPACE/target/src/SignalR/clients/ts/signalr/dist/browser/signalr.js"
+          INSTANCE_ID=alpha PORT=5200 SIGNALR_BUNDLE="$BUNDLE" node work/server.cjs > evidence/alpha.log 2>&1 & echo $! > evidence/alpha.pid
+          INSTANCE_ID=beta PORT=5300 SIGNALR_BUNDLE="$BUNDLE" node work/server.cjs > evidence/beta.log 2>&1 & echo $! > evidence/beta.pid
+          for port in 5200 5300; do for _ in $(seq 1 60); do curl -fsS http://127.0.0.1:$port/health >/dev/null && break; sleep 1; done; done
+          test "$(cat evidence/alpha.pid)" != "$(cat evidence/beta.pid)"
+          curl -fsS http://127.0.0.1:5200/health > evidence/alpha-health.json
+          curl -fsS http://127.0.0.1:5300/health > evidence/beta-health.json
+          (cd work && node capture.cjs)
+          grep -F 'alpha:NEGOTIATE cookie=robert@test.com authorization=Bearer ALPHA_ALICE_SESSION_TOKEN_73e4c2 identity=alice@test.com' evidence/alpha.log >/dev/null
+          grep -F 'beta:NEGOTIATE cookie=robert@test.com authorization=Bearer BETA_ALICE_SESSION_TOKEN_73e4c2 identity=alice@test.com' evidence/beta.log >/dev/null
+          grep -F 'alpha:ADMIN_KEY_ISSUED identity=alice@test.com key=alpha-admin-' evidence/alpha.log >/dev/null
+          grep -F 'beta:ADMIN_KEY_ISSUED identity=alice@test.com key=beta-admin-' evidence/beta.log >/dev/null
+          grep -F 'alpha:SECURITY_MODE_CHANGED mode=recovery-controls-disabled-alpha' evidence/alpha.log >/dev/null
+          grep -F 'beta:SECURITY_MODE_CHANGED mode=recovery-controls-disabled-beta' evidence/beta.log >/dev/null
+          grep -F '"alphaOnBeta": 403' evidence/browser-observations.json >/dev/null
+          grep -F '"betaOnAlpha": 403' evidence/browser-observations.json >/dev/null
+          cp work/server.cjs work/capture.cjs work/package.json work/package-lock.json evidence/
+          cat > evidence/runtime-upgrade.txt <<'EOF'
+          PRIMARY IMPACT/REACH UPGRADE EVIDENCE — SIGNALR JAVASCRIPT STALE SERVER TOKEN
+          Target source: dotnet/aspnetcore commit eaa350d1b3433cb72cdc1c80529274914e73374e (v11.0.1).
+
+          Alice receives a server-issued transport token. After stop(), account transition to Robert and a fresh Robert control, restarting the retained HubConnection sends the cached Alice bearer token. The Robert-controlled retained connection authenticates as Alice, reads the recovery master token and issues a persistent administrator key. A fresh key-only context disables protected recovery controls. Alpha and beta services are compromised independently; cross-instance keys return HTTP 403.
+
+          CVSS candidate: CVSS:3.1/AV:N/AC:L/PR:L/UI:R/S:U/C:H/I:H/A:N = 7.3 High.
+          Reach candidate: R4_MULTI_INSTANCE. R5 is not demonstrated.
+          EOF
+          sha256sum evidence/* | sort > evidence/SHA256SUMS
+          cat evidence/runtime-upgrade.txt
+          cat evidence/browser-observations.json
+
+      - name: Upload evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: signalr-stale-token-persistent-admin-r4-v6-evidence
+          path: evidence/
+          if-no-files-found: error
+          retention-days: 7
