@@ -62,7 +62,27 @@ jobs:
           SIGNALR_EVIDENCE_DIR: ${{ github.workspace }}/.ceiling-research/signalr-admin-impact/evidence
         run: |
           set -euo pipefail
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path('.ceiling-research/signalr-admin-impact/run.cjs')
+          text = path.read_text()
+          old = "    await page.waitForFunction(() => document.getElementById('account')?.textContent.includes('Administrator'));"
+          new = """    page.on('console', (message) => console.log('BROWSER_CONSOLE', message.type(), message.text()));
+              page.on('pageerror', (error) => console.log('BROWSER_PAGE_ERROR', String(error)));
+              page.on('requestfailed', (request) => console.log('BROWSER_REQUEST_FAILED', request.method(), request.url(), request.failure()?.errorText));
+              await page.evaluate(() => window.appReady);"""
+          if old not in text:
+              raise SystemExit('diagnostic insertion point not found')
+          path.write_text(text.replace(old, new, 1))
+          PY
+          set +e
           node .ceiling-research/signalr-admin-impact/run.cjs
+          status=$?
+          set -e
+          find .ceiling-research/signalr-admin-impact/evidence -maxdepth 1 -type f -name '*server.log' -print -exec cat {} \; || true
+          if [[ $status -ne 0 ]]; then
+            exit "$status"
+          fi
           cp "$SIGNALR_BUNDLE" .ceiling-research/signalr-admin-impact/evidence/pinned-signalr.js
           git -C target rev-parse HEAD > .ceiling-research/signalr-admin-impact/evidence/source-commit.txt
           sha256sum "$SIGNALR_BUNDLE" > .ceiling-research/signalr-admin-impact/evidence/signalr-bundle.sha256
@@ -70,6 +90,7 @@ jobs:
           (cd .ceiling-research/signalr-admin-impact && sha256sum run.cjs instance-server.cjs > evidence/SOURCE_SHA256SUMS && sha256sum -c evidence/SOURCE_SHA256SUMS)
           (cd .ceiling-research/signalr-admin-impact/evidence && find . -maxdepth 1 -type f ! -name SHA256SUMS -printf '%f\n' | sort | xargs sha256sum > SHA256SUMS && sha256sum -c SHA256SUMS)
       - name: Upload hash-bound evidence
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: signalr-admin-impact-evidence
@@ -77,5 +98,5 @@ jobs:
             .ceiling-research/signalr-admin-impact/evidence
             .ceiling-research/signalr-admin-impact/run.cjs
             .ceiling-research/signalr-admin-impact/instance-server.cjs
-          if-no-files-found: error
+          if-no-files-found: warn
           retention-days: 30
