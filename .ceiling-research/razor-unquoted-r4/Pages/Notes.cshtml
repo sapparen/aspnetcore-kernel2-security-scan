@@ -1,0 +1,47 @@
+@page
+@model RazorUnquotedR4.Pages.NotesModel
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Shared Payroll Notes</title>
+    <style>
+        body { font-family: system-ui, sans-serif; margin: 3rem; color: #172033; }
+        main { max-width: 60rem; }
+        section { border: 1px solid #cbd5e1; border-radius: .5rem; padding: 1rem; margin-bottom: 1rem; }
+        input { width: 75%; padding: .6rem; }
+        button { padding: .65rem 1rem; }
+        pre { white-space: pre-wrap; overflow-wrap: anywhere; background: #f5f7fa; padding: .75rem; }
+        #target, #safe-target { display: inline-block; padding: .5rem; border: 1px dashed #64748b; margin-right: .5rem; }
+    </style>
+</head>
+<body>
+<main>
+    <h1>Shared Payroll Notes — @Model.Instance</h1>
+    <p>Signed in as <strong>@Model.Identity</strong> (@Model.Role)</p>
+    @if (Model.Role == "user")
+    {
+        <section>
+            <h2>Update shared note</h2>
+            <form method="post">
+                <input name="note" value="@Model.Note" aria-label="Shared note">
+                <button type="submit">Save note</button>
+            </form>
+        </section>
+    }
+    <section>
+        <h2>Payroll note</h2>
+        <pre id="stored-note">@Model.Note</pre>
+        <div id="target" data-note=@Model.Note>Unquoted target</div>
+        <div id="safe-target" data-note="@Model.Note">Quoted control</div>
+        <pre id="status">Framework encoding status available</pre>
+    </section>
+    <section>
+        <h2>Administrator export</h2>
+        <pre id="leak">Protected administrator value has not been loaded</pre>
+        <pre id="after">Rotated administrator value has not been loaded</pre>
+    </section>
+</main>
+</body>
+</html>
