@@ -71,7 +71,7 @@ static IResult HandleNegotiate(
     string hubName,
     bool requireSession,
     ConcurrentQueue<NegotiateRecord> records,
-    IServiceManager serviceManager)
+    ServiceManager serviceManager)
 {
     var sessionUser = context.Request.Cookies.TryGetValue("native_session", out var cookieUser)
         ? cookieUser
