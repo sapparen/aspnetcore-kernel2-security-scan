@@ -13,16 +13,20 @@ cp "$ROOT/Provider.csproj" "$WORK/provider/Provider.csproj"
 cp "$ROOT/ProviderProgram.cs" "$WORK/provider/Program.cs"
 cp "$ROOT/capture.mjs" "$WORK/js/capture.mjs"
 
+# Chromium blocks port 6000 as an unsafe historical X11 port. Use 6100 for the isolated IdP.
+sed -i 's/127\.0\.0\.1:6000/127.0.0.1:6100/g' "$WORK/js/capture.mjs"
+sed -i 's/uri\.Port == 6000/uri.Port == 6100/g' "$WORK/provider/Program.cs"
+
 openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "$WORK/idp-private.pem" >/dev/null 2>&1
 openssl pkey -in "$WORK/idp-private.pem" -pubout -out "$WORK/idp-public.pem" >/dev/null 2>&1
 sha256sum "$WORK/idp-private.pem" | awk '{print $1}' > "$EVIDENCE/idp-private-key.sha256"
 cp "$WORK/idp-public.pem" "$EVIDENCE/idp-public.pem"
 openssl pkey -pubin -in "$WORK/idp-public.pem" -outform DER | sha256sum | awk '{print $1}' > "$EVIDENCE/idp-public-key-spki.sha256"
 
-dotnet --info > "$EVIDENCE/dotnet-info.txt"
-dotnet build "$WORK/provider/Provider.csproj" -c Release -o "$WORK/bin/provider" --nologo
-dotnet build "$WORK/target/Target.csproj" -c Release -p:RdgEnabled=true -p:BaseIntermediateOutputPath=obj/generated/ -o "$WORK/bin/generated" --nologo
-dotnet build "$WORK/target/Target.csproj" -c Release -p:RdgEnabled=false -p:BaseIntermediateOutputPath=obj/runtime/ -o "$WORK/bin/runtime" --nologo
+(cd "$WORK" && dotnet --info > "$EVIDENCE/dotnet-info.txt")
+(cd "$WORK/provider" && dotnet build Provider.csproj -c Release -o "$WORK/bin/provider" --nologo)
+(cd "$WORK/target" && dotnet build Target.csproj -c Release -p:RdgEnabled=true -p:BaseIntermediateOutputPath=obj/generated/ -o "$WORK/bin/generated" --nologo)
+(cd "$WORK/target" && dotnet build Target.csproj -c Release -p:RdgEnabled=false -p:BaseIntermediateOutputPath=obj/runtime/ -o "$WORK/bin/runtime" --nologo)
 
 pids=()
 cleanup() {
@@ -32,7 +36,7 @@ cleanup() {
 trap cleanup EXIT
 
 IDP_PRIVATE_KEY="$WORK/idp-private.pem" \
-ASPNETCORE_URLS="http://127.0.0.1:6000" \
+ASPNETCORE_URLS="http://127.0.0.1:6100" \
 dotnet "$WORK/bin/provider/Provider.dll" > "$EVIDENCE/provider.log" 2>&1 &
 pids+=("$!")
 echo "$!" > "$EVIDENCE/provider.pid"
@@ -42,7 +46,7 @@ start_target() {
   INSTANCE_ID="$id" \
   STATE_KEY_BASE64="$state_key" \
   IDP_PUBLIC_KEY="$WORK/idp-public.pem" \
-  IDP_BASE="http://127.0.0.1:6000" \
+  IDP_BASE="http://127.0.0.1:6100" \
   ASPNETCORE_URLS="http://127.0.0.1:$port" \
   dotnet "$WORK/bin/$build/Target.dll" > "$EVIDENCE/$build-$id.log" 2>&1 &
   pids+=("$!")
@@ -66,14 +70,14 @@ wait_ready() {
   fi
 }
 
-wait_ready "http://127.0.0.1:6000/health" provider
+wait_ready "http://127.0.0.1:6100/health" provider
 wait_ready "http://127.0.0.1:6200/health" generated-alpha
 wait_ready "http://127.0.0.1:6300/health" generated-beta
 wait_ready "http://127.0.0.1:6400/health" runtime-alpha
 wait_ready "http://127.0.0.1:6500/health" runtime-beta
 
 cat "$EVIDENCE"/*.pid | sort -u | wc -l | grep -qx 5
-curl -fsS "http://127.0.0.1:6000/health" > "$EVIDENCE/provider-health.json"
+curl -fsS "http://127.0.0.1:6100/health" > "$EVIDENCE/provider-health.json"
 for port in 6200 6300 6400 6500; do curl -fsS "http://127.0.0.1:$port/health"; echo; done > "$EVIDENCE/initial-health.jsonl"
 
 (
@@ -118,7 +122,9 @@ for png in 01-start.png 02-exploit.png 03-result.png; do
   file "$EVIDENCE/$png" | grep -F 'PNG image data' >/dev/null
 done
 
-cp "$ROOT/Target.csproj" "$ROOT/TargetProgram.cs" "$ROOT/Provider.csproj" "$ROOT/ProviderProgram.cs" "$ROOT/capture.mjs" "$ROOT/validate.sh" "$EVIDENCE/"
+cp "$ROOT/Target.csproj" "$ROOT/TargetProgram.cs" "$ROOT/Provider.csproj" "$ROOT/validate.sh" "$EVIDENCE/"
+cp "$WORK/provider/Program.cs" "$EVIDENCE/ProviderProgram.cs"
+cp "$WORK/js/capture.mjs" "$EVIDENCE/capture.mjs"
 
 cat > "$EVIDENCE/assessment.txt" <<'ASSESSMENT'
 RDG ASPARAMETERS PR:N EXTERNAL-IDENTITY DIFFERENTIAL — FINAL NATIVE VALIDATION
